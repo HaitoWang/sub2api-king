@@ -131,7 +131,7 @@ func (p *Pool) finishDialLocked(permit *dialPermit, outcome string, now time.Tim
 	st := permit.state
 	st.inFlight--
 	st.used = now
-	// Keep explicit upstream errors on the established admission/error path.
+	// Keep explicit upstream client/rate/auth errors on the established path.
 	// A later retry must not turn this optimization into a rate/auth bypass.
 	if outcome == "http_error" {
 		st.httpErrorUntil = now.Add(accountActivityWindow)
@@ -154,7 +154,7 @@ func (p *Pool) finishDialLocked(permit *dialPermit, outcome string, now time.Tim
 		st.blockedUntil = now.Add(delay)
 		return
 	}
-	if permit.epoch == st.epoch && (outcome == "success" || outcome == "http_error" || outcome == "unsupported") {
+	if permit.epoch == st.epoch && (outcome == "success" || outcome == "http_error" || outcome == "http_server_error" || outcome == "unsupported") {
 		st.failures = 0
 		st.blockedUntil = time.Time{}
 	}
@@ -187,7 +187,7 @@ func diagnosticToken(value string) string {
 		return ""
 	}
 	for _, r := range value {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
 			return ""
 		}
 	}

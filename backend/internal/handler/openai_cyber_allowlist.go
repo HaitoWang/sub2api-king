@@ -6,7 +6,11 @@ import (
 )
 
 func (h *OpenAIGatewayHandler) cyberPolicyLogOnly(c *gin.Context, apiKey *service.APIKey) bool {
-	return h != nil && c != nil && c.Request != nil && h.gatewayService.CyberPolicyLogOnly(c.Request.Context(), apiKey)
+	if h == nil || c == nil || c.Request == nil || apiKey == nil {
+		return false
+	}
+	return !h.contentModerationService.AuditsUser(c.Request.Context(), apiKey.UserID) ||
+		h.gatewayService.CyberPolicyLogOnly(c.Request.Context(), apiKey)
 }
 
 // Both HTTP and WebSocket admission skip existing blocks for trusted users.

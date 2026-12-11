@@ -358,6 +358,10 @@ type PluginTransportError struct {
 	Code        string
 	Message     string
 	RequestSent bool
+
+	// Diagnostic only: deliberately not exposed via Unwrap. A sent SmartWS
+	// generation must not become retryable through errors.As(UpstreamFailoverError).
+	cause error
 }
 
 func (e *PluginTransportError) Error() string {

@@ -137,6 +137,36 @@
       </div>
     </div>
 
+    <!-- Fast Degrade Check Indicator -->
+    <div v-if="isDegraded" class="group relative">
+      <span
+        data-testid="account-degraded-badge"
+        class="inline-flex items-center gap-1 rounded border border-orange-300 bg-orange-100 px-1.5 py-0.5 text-xs font-semibold text-orange-800 dark:border-orange-700/60 dark:bg-orange-950/60 dark:text-orange-300"
+      >
+        <Icon name="exclamationTriangle" size="xs" :stroke-width="2" />
+        {{ t('admin.accounts.status.degradedBadge') }}
+      </span>
+      <div
+        class="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-64 -translate-x-1/2 whitespace-normal rounded bg-gray-900 px-3 py-2 text-left text-xs leading-relaxed text-white opacity-0 shadow-lg transition-opacity group-hover:opacity-100 dark:bg-gray-800"
+      >
+        <div class="font-semibold text-orange-300">{{ t('admin.accounts.status.degradedTooltipTitle') }}</div>
+        <div v-if="degradeInfo?.message" class="mt-0.5 text-gray-200">{{ degradeInfo.message }}</div>
+        <div v-if="degradeInfo?.checked_at" class="mt-1 text-[11px] text-gray-400">
+          {{ t('admin.accounts.status.degradedTooltipCheckedAt', { time: formatDateTime(degradeInfo.checked_at) }) }}
+        </div>
+        <div class="mt-0.5 text-[11px]" :class="degradeInfo?.auto_paused ? 'text-orange-300' : 'text-gray-400'">
+          {{
+            degradeInfo?.auto_paused
+              ? t('admin.accounts.status.degradedTooltipPaused')
+              : t('admin.accounts.status.degradedTooltipMarkOnly')
+          }}
+        </div>
+        <div
+          class="absolute left-1/2 top-full -translate-x-1/2 border-4 border-transparent border-t-gray-900 dark:border-t-gray-800"
+        ></div>
+      </div>
+    </div>
+
     <!-- Overload Indicator (529) -->
     <div v-if="isOverloaded" class="group relative">
       <span
@@ -277,6 +307,14 @@ const isOverloaded = computed(() => {
 const isTempUnschedulable = computed(() => {
   if (!props.account.temp_unschedulable_until) return false
   return new Date(props.account.temp_unschedulable_until) > new Date()
+})
+
+const degradeInfo = computed(() => {
+  return props.account.extra?.fast_degrade_check ?? null
+})
+
+const isDegraded = computed(() => {
+  return degradeInfo.value?.degraded === true
 })
 
 // Computed: has error status

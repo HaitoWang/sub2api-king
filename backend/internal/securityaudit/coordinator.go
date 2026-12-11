@@ -3,6 +3,7 @@ package securityaudit
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 )
@@ -13,6 +14,8 @@ type LegacyEngine interface {
 
 type PromptEngine interface {
 	EffectiveMode() Mode
+	// Enqueue borrows req read-only for this call; implementations must copy
+	// any request memory retained after returning.
 	Enqueue(ctx context.Context, req Request) error
 	Evaluate(ctx context.Context, req Request) (*PromptDecision, error)
 }
@@ -38,7 +41,7 @@ func (c *Coordinator) Check(ctx context.Context, req Request) Decision {
 	case ModeAsync:
 		// Enqueue is deliberately best-effort. The implementation owns a bounded
 		// context and copies request memory before it can outlive the Handler.
-		_ = c.prompt.Enqueue(ctx, req.Clone())
+		_ = c.prompt.Enqueue(ctx, req)
 		legacy, _ := c.checkLegacy(ctx, req)
 		return prioritize(legacy, nil)
 	case ModeBlocking:
@@ -88,7 +91,15 @@ func (c *Coordinator) checkLegacy(ctx context.Context, req Request) (*LegacyDeci
 	if c.legacy == nil {
 		return nil, nil
 	}
-	return c.legacy.Check(ctx, req)
+	decision, err := c.legacy.Check(ctx, req)
+	if err != nil {
+		slog.Warn("content_moderation.check_failed", "request_id", req.RequestID, "error", err)
+		return &LegacyDecision{
+			Allowed: true, Blocked: false, Flagged: false,
+			ErrorCode: LegacyModerationUnavailableCode, Action: "error",
+		}, nil
+	}
+	return decision, nil
 }
 
 func prioritize(legacy *LegacyDecision, prompt *PromptDecision) Decision {
@@ -101,8 +112,12 @@ func prioritize(legacy *LegacyDecision, prompt *PromptDecision) Decision {
 		if code == "" {
 			code = "content_policy_violation"
 		}
+		kind := DecisionBlock
+		if legacy.Action == "error" && status == http.StatusServiceUnavailable && !legacy.Flagged {
+			kind = DecisionUnavailable
+		}
 		return Decision{
-			Kind: DecisionBlock, HTTPStatus: status, ErrorCode: code, ClientMessage: legacy.Message,
+			Kind: kind, HTTPStatus: status, ErrorCode: code, ClientMessage: legacy.Message,
 			Legacy: legacy, Prompt: prompt, AllowNextStage: false,
 		}
 	}

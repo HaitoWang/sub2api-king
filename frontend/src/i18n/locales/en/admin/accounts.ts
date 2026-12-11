@@ -253,7 +253,14 @@ export default {
         creditsExhaustedUntil: 'AI Credits exhausted, expected recovery at {time}',
         overloadedUntil: 'Overloaded until {time}',
         viewTempUnschedDetails: 'View temp unschedulable details',
-        tempUnschedulableUntil: 'Resumes {time}'
+        tempUnschedulableUntil: 'Resumes {time}',
+        degraded: 'Degraded',
+        degradedBadge: 'Degraded',
+        degradedAutoPaused: 'Auto-paused by degradation check',
+        degradedTooltipTitle: 'Fast Degradation Check (Generic non-BPS)',
+        degradedTooltipCheckedAt: 'Checked at: {time}',
+        degradedTooltipPaused: 'Automatically paused by degradation check',
+        degradedTooltipMarkOnly: 'Marked degraded only, not paused'
       },
       columns: {
         name: 'Name',
@@ -1679,6 +1686,10 @@ export default {
         grokLastHeadersSeen: 'Headers {time}',
         passiveSampled: 'Passive',
         activeQuery: 'Query',
+        quotaRefreshFailedCached: 'Refresh failed. Showing a previous observation; remaining quota is unconfirmed.',
+        quotaRefreshFailedUnknown: 'Refresh failed. Current quota is unknown.',
+        quotaObservedAt: 'Quota observed: ',
+        quotaObservationUnknown: 'Unknown (cached)',
         estimatedTotalCost: 'Est. total ${cost}',
         estimatedTotalCostTooltip: 'Estimated total cost at 100% utilization, based on current window cost and utilization'
       },

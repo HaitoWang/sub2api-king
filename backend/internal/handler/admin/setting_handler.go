@@ -52,6 +52,7 @@ func firstNonEmpty(values ...string) string {
 // SettingHandler 系统设置处理器
 type SettingHandler struct {
 	settingService           *service.SettingService
+	groupDegradeCheckService *service.GroupDegradeCheckService
 	emailService             *service.EmailService
 	turnstileService         *service.TurnstileService
 	aliyunCaptchaService     *service.AliyunCaptchaService
@@ -87,6 +88,11 @@ func (h *SettingHandler) SetNotificationEmailService(notificationEmailService *s
 // changing the constructor signature used by existing unit tests.
 func (h *SettingHandler) SetAliyunCaptchaService(aliyunCaptchaService *service.AliyunCaptchaService) {
 	h.aliyunCaptchaService = aliyunCaptchaService
+}
+
+// SetGroupDegradeCheckService attaches the group fast degrade check service without changing constructor signatures.
+func (h *SettingHandler) SetGroupDegradeCheckService(groupDegradeCheckService *service.GroupDegradeCheckService) {
+	h.groupDegradeCheckService = groupDegradeCheckService
 }
 
 // SetStepUpDeps attaches the services backing the step-up switch preconditions

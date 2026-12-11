@@ -20,8 +20,9 @@ type accountState struct {
 	waiters          []*capacityWaiter
 }
 type capacityWaiter struct {
-	key   string
-	bytes int
+	key     string
+	bytes   int
+	started time.Time
 }
 
 // Keep account admission stable across session headers, token refreshes and
@@ -84,28 +85,44 @@ func (p *Pool) capacityLocked(now time.Time) (int, int) {
 	}
 	return capacity, accounts
 }
+func (p *Pool) attachLocked(c *connection) {
+	p.connections[c] = struct{}{}
+	if p.connectionsByKey[c.key] == nil {
+		p.connectionsByKey[c.key] = make(map[*connection]struct{})
+	}
+	p.connectionsByKey[c.key][c] = struct{}{}
+}
 func (p *Pool) detachLocked(c *connection) bool {
 	if _, exists := p.connections[c]; !exists {
 		return false
 	}
 	delete(p.connections, c)
+	delete(p.connectionsByKey[c.key], c)
+	if len(p.connectionsByKey[c.key]) == 0 {
+		delete(p.connectionsByKey, c.key)
+	}
 	if st := p.accounts[c.accountKey]; st != nil {
 		st.sockets--
+	}
+	return true
+}
+func (p *Pool) expireIdleLocked(c *connection, now time.Time) bool {
+	if c.active != nil || !p.expired(c, now) || !p.detachLocked(c) {
+		return false
+	}
+	p.counters["idle_expired"]++
+	if now.Sub(c.created) >= p.config.lifetime {
+		p.counters["idle_expired_lifetime"]++
+	} else {
+		p.counters["idle_expired_timeout"]++
 	}
 	return true
 }
 func (p *Pool) expiredIdleLocked(now time.Time) []*connection {
 	var stale []*connection
 	for c := range p.connections {
-		if c.active == nil && p.expired(c, now) {
-			p.detachLocked(c)
+		if p.expireIdleLocked(c, now) {
 			stale = append(stale, c)
-			p.counters["idle_expired"]++
-			if now.Sub(c.created) >= p.config.lifetime {
-				p.counters["idle_expired_lifetime"]++
-			} else {
-				p.counters["idle_expired_timeout"]++
-			}
 		}
 	}
 	if len(stale) > 0 {
@@ -141,6 +158,11 @@ func (p *Pool) removeWaiterLocked(st *accountState, waiter *capacityWaiter) {
 			st.waiters = st.waiters[:len(st.waiters)-1]
 			p.waiting--
 			p.waitingBytes -= waiter.bytes
+			elapsed := uint64(time.Since(waiter.started).Milliseconds())
+			p.counters["wait_duration_ms_total"] += elapsed
+			if elapsed > p.counters["wait_duration_ms_max"] {
+				p.counters["wait_duration_ms_max"] = elapsed
+			}
 			p.signalLocked()
 			return
 		}
@@ -211,7 +233,9 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 			return nil, nil, nil
 		}
 		now := time.Now()
-		stale := p.expiredIdleLocked(now)
+		// The sweeper handles global expiry. On the request path, inspect only
+		// exact-affinity candidates and never lease an expired idle connection.
+		var stale []*connection
 		state = p.accountLocked(account, now)
 		if state == nil {
 			p.fallbackCountLocked("account_state_full")
@@ -221,8 +245,9 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 		}
 		var found *connection
 		keyCount := p.openingKeys[key]
-		for item := range p.connections {
-			if item.key != key {
+		for item := range p.connectionsByKey[key] {
+			if p.expireIdleLocked(item, now) {
+				stale = append(stale, item)
 				continue
 			}
 			keyCount++
@@ -230,6 +255,9 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 				(found == nil || item.used.After(found.used)) {
 				found = item
 			}
+		}
+		if len(stale) > 0 {
+			p.signalLocked()
 		}
 		if found != nil && p.reuseTurnLocked(state, waiter, key) {
 			found.active = l
@@ -323,6 +351,13 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 			p.counters["cold_identity_fast_fallback"]++
 			immediate = true
 		}
+		// A busy reusable socket is no reason to delay a complete HTTP request.
+		// Explicit upstream client/rate/auth errors retain their existing bounded
+		// admission path; this optimization must not bypass their handling.
+		if !immediate && !recentHTTPError && p.config.preferImmediate {
+			p.counters["busy_identity_fast_fallback"]++
+			immediate = true
+		}
 		if immediate || !now.Before(deadline) {
 			if waiter != nil && !now.Before(deadline) {
 				p.counters["wait_timeout"]++
@@ -348,11 +383,15 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 				closeDetached(stale)
 				return nil, nil, nil
 			}
-			waiter = &capacityWaiter{key: key, bytes: l.requestBytes}
+			waiter = &capacityWaiter{key: key, bytes: l.requestBytes, started: now}
 			state.waiters = append(state.waiters, waiter)
 			p.waiting++
 			p.waitingBytes += l.requestBytes
 			p.counters["wait_started"]++
+			p.counters["wait_reason_"+reason]++
+			if recentHTTPError {
+				p.counters["wait_after_http_error"]++
+			}
 		}
 		if delay > deadline.Sub(now) {
 			delay = deadline.Sub(now)

@@ -13,6 +13,9 @@ import (
 // GetAdminAPIKey 获取管理员 API Key 状态
 // GET /api/v1/admin/settings/admin-api-key
 func (h *SettingHandler) GetAdminAPIKey(c *gin.Context) {
+	if !requireAdminKeyJWT(c) {
+		return
+	}
 	maskedKey, exists, err := h.settingService.GetAdminAPIKeyStatus(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -25,9 +28,21 @@ func (h *SettingHandler) GetAdminAPIKey(c *gin.Context) {
 	})
 }
 
-// RegenerateAdminAPIKey 生成/重新生成管理员 API Key
+// RegenerateAdminAPIKey 轮换已存在的旧版管理员 API Key
 // POST /api/v1/admin/settings/admin-api-key/regenerate
 func (h *SettingHandler) RegenerateAdminAPIKey(c *gin.Context) {
+	if !requireAdminKeyJWT(c) {
+		return
+	}
+	_, exists, err := h.settingService.GetAdminAPIKeyStatus(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if !exists {
+		response.Error(c, 403, "旧版密钥已停止新建，请创建权限管理密钥")
+		return
+	}
 	key, err := h.settingService.GenerateAdminAPIKey(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -42,6 +57,9 @@ func (h *SettingHandler) RegenerateAdminAPIKey(c *gin.Context) {
 // DeleteAdminAPIKey 删除管理员 API Key
 // DELETE /api/v1/admin/settings/admin-api-key
 func (h *SettingHandler) DeleteAdminAPIKey(c *gin.Context) {
+	if !requireAdminKeyJWT(c) {
+		return
+	}
 	if err := h.settingService.DeleteAdminAPIKey(c.Request.Context()); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -112,15 +130,17 @@ func (h *SettingHandler) GetRateLimit429CooldownSettings(c *gin.Context) {
 	}
 
 	response.Success(c, dto.RateLimit429CooldownSettings{
-		Enabled:         settings.Enabled,
-		CooldownSeconds: settings.CooldownSeconds,
+		Enabled:               settings.Enabled,
+		CooldownSeconds:       settings.CooldownSeconds,
+		OpenAIOAuthMaxRetries: settings.OpenAIOAuthMaxRetries,
 	})
 }
 
 // UpdateRateLimit429CooldownSettingsRequest 更新429默认回避配置请求
 type UpdateRateLimit429CooldownSettingsRequest struct {
-	Enabled         bool `json:"enabled"`
-	CooldownSeconds int  `json:"cooldown_seconds"`
+	OpenAIOAuthMaxRetries *int `json:"openai_oauth_max_retries"`
+	Enabled               bool `json:"enabled"`
+	CooldownSeconds       int  `json:"cooldown_seconds"`
 }
 
 // UpdateRateLimit429CooldownSettings 更新429默认回避配置
@@ -132,9 +152,18 @@ func (h *SettingHandler) UpdateRateLimit429CooldownSettings(c *gin.Context) {
 		return
 	}
 
+	current, err := h.settingService.GetRateLimit429CooldownSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if req.OpenAIOAuthMaxRetries != nil {
+		current.OpenAIOAuthMaxRetries = *req.OpenAIOAuthMaxRetries
+	}
 	settings := &service.RateLimit429CooldownSettings{
-		Enabled:         req.Enabled,
-		CooldownSeconds: req.CooldownSeconds,
+		OpenAIOAuthMaxRetries: current.OpenAIOAuthMaxRetries,
+		Enabled:               req.Enabled,
+		CooldownSeconds:       req.CooldownSeconds,
 	}
 
 	if err := h.settingService.SetRateLimit429CooldownSettings(c.Request.Context(), settings); err != nil {
@@ -149,8 +178,9 @@ func (h *SettingHandler) UpdateRateLimit429CooldownSettings(c *gin.Context) {
 	}
 
 	response.Success(c, dto.RateLimit429CooldownSettings{
-		Enabled:         updatedSettings.Enabled,
-		CooldownSeconds: updatedSettings.CooldownSeconds,
+		Enabled:               updatedSettings.Enabled,
+		CooldownSeconds:       updatedSettings.CooldownSeconds,
+		OpenAIOAuthMaxRetries: updatedSettings.OpenAIOAuthMaxRetries,
 	})
 }
 

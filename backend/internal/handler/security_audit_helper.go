@@ -69,6 +69,16 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 	if c == nil || c.Request == nil {
 		return nil
 	}
+	userID := subject.UserID
+	if apiKey != nil && apiKey.UserID > 0 {
+		userID = apiKey.UserID
+	}
+	if !legacy.AuditsUser(c.Request.Context(), userID) {
+		if reqLog != nil {
+			reqLog.Info("security_audit.user_out_of_scope", zap.Int64("user_id", userID))
+		}
+		return nil
+	}
 	cacheCompletion := cachesSecurityAuditCompletion(stage)
 	if cacheCompletion {
 		if completed, exists := c.Get(securityAuditCompletedContextKey); exists && completed == true {
@@ -84,10 +94,13 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 		decision.Legacy = &securityaudit.LegacyDecision{
 			Allowed: legacyDecision.Allowed, Blocked: legacyDecision.Blocked, Flagged: legacyDecision.Flagged,
 			Message: legacyDecision.Message, StatusCode: legacyDecision.StatusCode,
-			ErrorCode: "content_policy_violation", Action: legacyDecision.Action,
+			ErrorCode: contentModerationErrorCode(legacyDecision), Action: legacyDecision.Action,
 		}
 		if legacyDecision.Blocked {
-			decision.Kind, decision.HTTPStatus, decision.ErrorCode, decision.ClientMessage, decision.AllowNextStage = securityaudit.DecisionBlock, contentModerationStatus(legacyDecision), "content_policy_violation", legacyDecision.Message, false
+			decision.Kind, decision.HTTPStatus, decision.ErrorCode, decision.ClientMessage, decision.AllowNextStage = securityaudit.DecisionBlock, contentModerationStatus(legacyDecision), contentModerationErrorCode(legacyDecision), legacyDecision.Message, false
+			if decision.ErrorCode == service.ContentModerationErrorCodeUnavailable {
+				decision.Kind = securityaudit.DecisionUnavailable
+			}
 		}
 		if decision.AllowNextStage && cacheCompletion {
 			c.Set(securityAuditCompletedContextKey, true)
@@ -145,6 +158,7 @@ func logSecurityAuditDone(reqLog *zap.Logger, request securityaudit.Request, dec
 	reqLog.Info("security_audit.gateway_check_done",
 		zap.String("request_id", request.RequestID), zap.String("decision", string(decision.Kind)),
 		zap.String("error_code", decision.ErrorCode), zap.Bool("allow_next_stage", decision.AllowNextStage),
+		zap.Bool("moderation_unavailable", decision.Legacy != nil && decision.Legacy.ErrorCode == securityaudit.LegacyModerationUnavailableCode),
 		zap.String("stage", request.Stage), zap.Bool("cached", cached))
 }
 

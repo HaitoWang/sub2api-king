@@ -14,23 +14,28 @@ import (
 const (
 	openAI429RecoveryKey        = "openai429Recovery"
 	openAI429RecoveryWindow     = 30 * time.Second
-	openAI429RecoveryMaxRetries = 3
+	openAI429RecoveryMaxRetries = 10
 )
 
 // The budget belongs to one downstream request (one turn for WS). Account
 // health resets and account switches cannot renew it. The deadline bounds
 // scheduling and retry starts, never an already running successful generation.
 type openAI429Recovery struct {
-	mu       sync.Mutex
-	deadline time.Time
-	retries  int
-	limit    int
-	lastErr  *service.UpstreamFailoverError
+	mu              sync.Mutex
+	configuredLimit *int
+	deadline        time.Time
+	retries         int
+	limit           int
+	lastErr         *service.UpstreamFailoverError
 }
 
 func openAI429RecoveryFor(c *gin.Context) *openAI429Recovery {
 	if value, ok := c.Get(openAI429RecoveryKey); ok {
-		return value.(*openAI429Recovery)
+		budget, valid := value.(*openAI429Recovery)
+		if !valid {
+			panic("invalid OpenAI 429 recovery context")
+		}
+		return budget
 	}
 	budget := &openAI429Recovery{}
 	c.Set(openAI429RecoveryKey, budget)
@@ -45,7 +50,11 @@ func (b *openAI429Recovery) allow(account *service.Account, err *service.Upstrea
 			return true
 		}
 		b.deadline = now.Add(openAI429RecoveryWindow)
-		b.limit = min(openAI429RecoveryMaxRetries, retryLimit)
+		maxRetries := openAI429RecoveryMaxRetries
+		if b.configuredLimit != nil {
+			maxRetries = *b.configuredLimit
+		}
+		b.limit = min(maxRetries, retryLimit)
 	}
 	b.lastErr = err
 	if retryLimit <= 0 || b.retries >= b.limit || !now.Before(b.deadline) {
@@ -107,6 +116,7 @@ func (b *openAI429Recovery) reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.deadline = time.Time{}
+	b.configuredLimit = nil
 	b.retries, b.limit, b.lastErr = 0, 0, nil
 }
 
@@ -121,12 +131,42 @@ func (h *OpenAIGatewayHandler) endExpiredOpenAI429Recovery(c *gin.Context, strea
 	return false
 }
 
-func allowOpenAI429Recovery(c *gin.Context, account *service.Account, err *service.UpstreamFailoverError, sameAccountCount int) bool {
-	if openAI429RecoveryFor(c).allow(account, err, sameAccountCount, effectiveSameAccountRetryLimit(err, account), time.Now()) {
+func (h *OpenAIGatewayHandler) allowOpenAI429Recovery(c *gin.Context, account *service.Account, err *service.UpstreamFailoverError, sameAccountCount int) bool {
+	budget := openAI429RecoveryFor(c)
+	budget.mu.Lock()
+	if budget.configuredLimit == nil && account != nil && account.IsOpenAIOAuthLike() && err != nil && err.StatusCode == http.StatusTooManyRequests {
+		limit := h.gatewayService.OpenAI429MaxRetries(c.Request.Context())
+		budget.configuredLimit = &limit
+	}
+	budget.mu.Unlock()
+	retryLimit := openAI429SameAccountRetryLimit(c, err, account)
+	if budget.allow(account, err, sameAccountCount, retryLimit, time.Now()) {
 		return true
 	}
 	requestLogger(c, "handler.openai_gateway").Warn("openai.429_recovery_exhausted",
-		zap.Int64("account_id", account.ID), zap.Int("max_retries", openAI429RecoveryMaxRetries),
+		zap.Int64("account_id", account.ID), zap.Int("max_retries", retryLimit),
 		zap.Duration("recovery_window", openAI429RecoveryWindow))
 	return false
+}
+
+// Use the same frozen policy for the request budget and the actual retry loop.
+func openAI429SameAccountRetryLimit(c *gin.Context, err *service.UpstreamFailoverError, account *service.Account) int {
+	limit := effectiveSameAccountRetryLimit(err, account)
+	if account == nil || !account.IsOpenAIOAuthLike() || err == nil || err.StatusCode != http.StatusTooManyRequests {
+		return limit
+	}
+	b := openAI429RecoveryFor(c)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.configuredLimit == nil {
+		return limit
+	}
+	configured := *b.configuredLimit
+	if account.IsPoolMode() {
+		configured = min(configured, limit)
+	}
+	if err.SameAccountRetryMax > 0 {
+		configured = min(configured, err.SameAccountRetryMax)
+	}
+	return configured
 }

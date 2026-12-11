@@ -21,6 +21,98 @@ export interface LiveCapability {
   reason?: string
 }
 
+export interface AutoPause429Policy {
+ enabled: boolean
+ revision: number
+ window_seconds: number
+ failure_threshold: number
+ quota_threshold: number
+}
+export async function getAutoPause429(id: number): Promise<AutoPause429Policy> {
+ const { data } = await apiClient.get<AutoPause429Policy>(`/admin/groups/${id}/429-auto-pause`)
+ return data
+}
+export async function setAutoPause429(id: number, policy: AutoPause429Policy): Promise<AutoPause429Policy> {
+ const { data } = await apiClient.put<AutoPause429Policy>(`/admin/groups/${id}/429-auto-pause`, policy)
+ return data
+}
+
+export interface GroupDegradeCheckPolicy {
+  enabled: boolean
+  interval_minutes: number
+  auto_pause: boolean
+  revision: number
+}
+
+export interface GroupDegradeCheckDegradedItem {
+  account_id: number
+  account_name: string
+  reason: string
+  message: string
+  paused: boolean
+}
+
+export interface GroupDegradeCheckRunSummary {
+  group_id: number
+  trigger: string
+  started_at: string
+  finished_at: string
+  duration_ms: number
+  total: number
+  normal: number
+  degraded: number
+  paused: number
+  inconclusive: number
+  auto_pause: boolean
+  include_paused: boolean
+  degraded_accounts: GroupDegradeCheckDegradedItem[]
+}
+
+export interface GroupDegradeCheckRuntimeStatus {
+  running: boolean
+  next_run_at?: string
+  last_run?: GroupDegradeCheckRunSummary | null
+  last_error?: string
+}
+
+export interface GroupDegradeCheckState {
+  policy: GroupDegradeCheckPolicy
+  status: GroupDegradeCheckRuntimeStatus
+  interception_stats?: {
+    total_accounts: number
+    today_accounts: number
+  } | null
+}
+
+export interface GroupDegradeCheckRunResponse extends GroupDegradeCheckState {
+  summary: GroupDegradeCheckRunSummary
+}
+
+export async function getGroupDegradeCheck(id: number): Promise<GroupDegradeCheckState> {
+  const { data } = await apiClient.get<GroupDegradeCheckState>(`/admin/groups/${id}/degrade-check`)
+  return data
+}
+
+export async function setGroupDegradeCheck(
+  id: number,
+  policy: GroupDegradeCheckPolicy
+): Promise<GroupDegradeCheckState> {
+  const { data } = await apiClient.put<GroupDegradeCheckState>(`/admin/groups/${id}/degrade-check`, policy)
+  return data
+}
+
+export async function runGroupDegradeCheck(
+  id: number,
+  includePaused: boolean = false
+): Promise<GroupDegradeCheckRunResponse> {
+  const { data } = await apiClient.post<GroupDegradeCheckRunResponse>(
+    `/admin/groups/${id}/degrade-check/run`,
+    { include_paused: includePaused },
+    { timeout: 310000 }
+  )
+  return data
+}
+
 export interface SmartWSPolicy {
   enabled: boolean
   revision: number

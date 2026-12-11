@@ -69,7 +69,7 @@ func provisionOpenAIIPv6Proxy(ctx context.Context, repo ProxyRepository) (*Proxy
 	if err != nil || port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid IPv6 egress proxy port")
 	}
-	secret, err := os.ReadFile(os.Getenv("OPENAI_IPV6_EGRESS_CONTROL_TOKEN_FILE"))
+	secret, err := os.ReadFile(os.Getenv("OPENAI_IPV6_EGRESS_CONTROL_TOKEN_FILE")) // #nosec G703 -- Credential path is deployment-owned environment configuration, not request input.
 	if err != nil || len(bytes.TrimSpace(secret)) < 32 {
 		return nil, fmt.Errorf("IPv6 egress control credential unavailable")
 	}
@@ -78,7 +78,7 @@ func provisionOpenAIIPv6Proxy(ctx context.Context, repo ProxyRepository) (*Proxy
 		return nil, err
 	}
 	body, _ := json.Marshal(map[string]string{"id": "oauth-" + hex.EncodeToString(id)})
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/v1/leases", bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/v1/leases", bytes.NewReader(body)) // #nosec G704 -- Endpoint is deployment-owned, parsed above, and cannot be selected by request input.
 	if err != nil {
 		return nil, fmt.Errorf("IPv6 egress request failed")
 	}
@@ -88,11 +88,11 @@ func provisionOpenAIIPv6Proxy(ctx context.Context, repo ProxyRepository) (*Proxy
 	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(request)
+	response, err := client.Do(request) // #nosec G704 -- Uses the validated deployment endpoint with redirects and environment proxies disabled.
 	if err != nil {
 		return nil, fmt.Errorf("IPv6 egress service unavailable")
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("IPv6 egress reservation failed (HTTP %d)", response.StatusCode)
 	}

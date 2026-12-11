@@ -24,6 +24,7 @@ type eventBody struct {
 	buffer                       []byte
 	terminal, successful, closed bool
 	responseID                   string
+	outputObserved               bool
 	stop                         chan struct{}
 	once                         sync.Once
 }
@@ -52,6 +53,9 @@ func (b *eventBody) Close() error {
 	return nil
 }
 func (b *eventBody) failure(reason string) (int, error) {
+	return b.fail(reason, nil)
+}
+func (b *eventBody) fail(reason string, transportErr error) (int, error) {
 	b.mu.Lock()
 	b.successful = false
 	b.mu.Unlock()
@@ -88,6 +92,9 @@ func (b *eventBody) failure(reason string) (int, error) {
 	b.pool.count("stream_failure_" + code)
 
 	_ = b.Close()
+	if transportErr != nil {
+		return 0, sentTransportError(reason, transportErr, !b.outputObserved)
+	}
 	return 0, &SentError{Err: errors.New(reason)}
 }
 func (b *eventBody) Read(destination []byte) (int, error) {
@@ -101,12 +108,24 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 		if len(b.buffer) > 0 && !b.closed {
 			n := copy(destination, b.buffer)
 			b.buffer = b.buffer[n:]
+			finished := b.terminal && b.successful && len(b.buffer) == 0
 			b.mu.Unlock()
+			if finished {
+				// The entire successful terminal has been consumed. Release before
+				// the caller flushes it or performs unrelated post-stream bookkeeping.
+				// Close is once-only, so this body's later Close cannot affect a new lease.
+				_ = b.Close()
+				b.pool.count("released_at_terminal")
+			}
 			return n, nil
 		}
 		closed, terminal := b.closed, b.terminal
+		finished := terminal && b.successful && len(b.buffer) == 0
 		b.mu.Unlock()
 		if closed {
+			if finished {
+				return 0, io.EOF
+			}
 			if err := b.ctx.Err(); err != nil {
 				return 0, &SentError{Err: err}
 			}
@@ -150,7 +169,7 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 			} else if errors.Is(next.err, websocket.ErrReadLimit) {
 				b.pool.count("socket_frame_limit")
 			}
-			return b.failure("upstream connection interrupted or invalid")
+			return b.fail("upstream connection interrupted or invalid", next.err)
 		}
 		if validateJSON(next.data) != nil {
 			return b.failure("invalid upstream JSON event")
@@ -159,8 +178,9 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 			Type       string `json:"type"`
 			ResponseID string `json:"response_id"`
 			Response   *struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
+				ID     string            `json:"id"`
+				Status string            `json:"status"`
+				Output []json.RawMessage `json:"output"`
 			} `json:"response"`
 		}
 		if json.Unmarshal(next.data, &event) != nil || !eventTypePattern.MatchString(event.Type) {
@@ -196,6 +216,16 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 		if current != "" && id != "" && id != current {
 			return b.failure("upstream response ID mismatch")
 		}
+		// Only lifecycle/control events may precede a recoverable transport
+		// failure. Unknown events, tool calls and terminal outcomes fail closed.
+		if !isControlEvent(event.Type) && event.Type != "response.created" &&
+			event.Type != "response.queued" && event.Type != "response.in_progress" &&
+			event.Type != "response.metadata" && event.Type != "keepalive" {
+			b.outputObserved = true
+		}
+		if event.Response != nil && len(event.Response.Output) != 0 {
+			b.outputObserved = true
+		}
 		terminal, success := false, false
 		switch event.Type {
 		case "response.completed", "response.done":
@@ -208,15 +238,15 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 			terminal = true
 		}
 		var encoded bytes.Buffer
-		encoded.WriteString("event: ")
-		encoded.WriteString(event.Type)
-		encoded.WriteByte('\n')
+		_, _ = encoded.WriteString("event: ")
+		_, _ = encoded.WriteString(event.Type)
+		_ = encoded.WriteByte('\n')
 		for _, line := range bytes.Split(next.data, []byte{'\n'}) {
-			encoded.WriteString("data: ")
-			encoded.Write(line)
-			encoded.WriteByte('\n')
+			_, _ = encoded.WriteString("data: ")
+			_, _ = encoded.Write(line)
+			_ = encoded.WriteByte('\n')
 		}
-		encoded.WriteByte('\n')
+		_ = encoded.WriteByte('\n')
 		b.mu.Lock()
 		if b.closed {
 			b.mu.Unlock()

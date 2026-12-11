@@ -12,6 +12,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	// Compact/model fallback loops may retry inside Forward. Once a WS message
 	// has been dispatched, even an internal retry must not generate it twice.
 	if attempt, _ := request.Context().Value(groupSmartWSAttemptKey{}).(*groupSmartWSAttempt); attempt != nil && attempt.sent.Load() {
+		if attempt.httpFallbackPending.CompareAndSwap(true, false) {
+			return s.doGroupSmartWSHTTPFallback(request, account, attempt)
+		}
 		return nil, finishGroupSmartWSAttempt(attempt, errSmartWSAlreadyDispatched)
 	}
 	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth && account.ProxyID != nil {

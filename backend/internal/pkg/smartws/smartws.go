@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -19,12 +18,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamnet"
 	"github.com/gorilla/websocket"
 )
 
 // SentError means a generation may have reached upstream. Callers must not replay
 // this request merely because no response bytes have reached the client yet.
-type SentError struct{ Err error }
+type SentError struct {
+	Err error
+	// These describe the failed attempt, not permission to replay it. The
+	// gateway must still check client output, cancellation and request tools.
+	TransportFailure bool
+	BeforeOutput     bool
+	CloseCode        int
+}
 
 func (e *SentError) Error() string     { return "smart WS request possibly dispatched: " + e.Err.Error() }
 func (e *SentError) Unwrap() error     { return e.Err }
@@ -42,6 +49,7 @@ type poolConfig struct {
 	adaptive                                    bool
 	perAccount, hardCapacity                    int
 	wait                                        time.Duration
+	preferImmediate                             bool
 	maxWaiters, accountWaiters, maxWaitingBytes int
 	idle, lifetime, handshake                   time.Duration
 	allowed                                     func(*url.URL) bool
@@ -56,6 +64,7 @@ type Pool struct {
 	mu                    sync.Mutex
 	config                poolConfig
 	connections           map[*connection]struct{}
+	connectionsByKey      map[string]map[*connection]struct{}
 	accounts              map[string]*accountState
 	changed               chan struct{}
 	waiting, waitingBytes int
@@ -94,17 +103,21 @@ type frame struct {
 
 // NewPool only permits the existing ChatGPT Codex HTTPS Responses endpoint.
 func NewPool() *Pool {
-	return newPool(poolConfig{capacity: 128, perKey: 64, adaptive: true, perAccount: 256, hardCapacity: 4096,
+	return newPool(defaultPoolConfig())
+}
+func defaultPoolConfig() poolConfig {
+	return poolConfig{capacity: 128, perKey: 64, adaptive: true, perAccount: 256, hardCapacity: 4096, preferImmediate: true,
 		wait: 2500 * time.Millisecond, maxWaiters: 256, accountWaiters: 32, maxWaitingBytes: 64 << 20, idle: 300 * time.Second,
 		lifetime: 20 * time.Minute, handshake: 5 * time.Second, allowed: productionTarget,
 		dialer: &websocket.Dialer{HandshakeTimeout: 5 * time.Second, EnableCompression: false,
 			ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10,
-			NetDialContext: (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext}})
+			NetDialContext: upstreamnet.NewDialer(5 * time.Second).DialContext}}
 }
 func newPool(c poolConfig) *Pool {
 	configureDialAdmission(&c)
 	p := &Pool{config: c, connections: make(map[*connection]struct{}), openingKeys: make(map[string]int),
-		accounts: make(map[string]*accountState), changed: make(chan struct{}),
+		connectionsByKey: make(map[string]map[*connection]struct{}),
+		accounts:         make(map[string]*accountState), changed: make(chan struct{}),
 		negative: make(map[string]time.Time), dials: make(map[string]*dialState), counters: make(map[string]uint64), stop: make(chan struct{})}
 	go p.sweep()
 	return p
@@ -137,6 +150,7 @@ func (p *Pool) Stats() map[string]any {
 	result["dial_concurrency_per_capability"] = p.config.dialConcurrent
 	result["dial_rate_per_second"] = p.config.dialRate
 	result["dial_burst"] = p.config.dialBurst
+	result["prefer_immediate"] = p.config.preferImmediate
 	result["dial_capabilities"] = len(p.dials)
 	result["handshake_diagnostics"] = append([]handshakeDiagnostic(nil), p.handshakes...)
 	for k, v := range p.counters {
@@ -451,6 +465,11 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 			outcome := "connect_error"
 			if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 				outcome = "http_error"
+				// A transient server failure belongs to this attempt. It must not
+				// disable fast HTTP admission for other sessions on the account.
+				if resp.StatusCode >= 500 {
+					outcome = "http_server_error"
+				}
 				switch resp.StatusCode {
 				case 400, 404, 405, 426, 501:
 					outcome = "unsupported"
@@ -515,7 +534,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 			_ = ws.Close()
 			return nil, false, nil
 		}
-		p.connections[c] = struct{}{}
+		p.attachLocked(c)
 		p.accounts[accountKey].sockets++
 		p.active++
 		p.counters["opened"]++
@@ -537,7 +556,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 	if err != nil {
 		p.count("dispatch_uncertain")
 		p.release(c, l, false, "")
-		return nil, true, &SentError{Err: errors.New("upstream write interrupted")}
+		return nil, true, sentTransportError("upstream write interrupted", err, true)
 	}
 	p.count("dispatched")
 	body := newEventBody(req.Context(), p, c, l)

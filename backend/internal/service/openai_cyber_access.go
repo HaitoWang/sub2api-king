@@ -12,7 +12,7 @@ import (
 
 const openAICyberAccessDeniedMessage = "The requested Cyber access program is not authorized for this model."
 
-var errOpenAICyberAccessDenied = errors.New(openAICyberAccessDeniedMessage)
+var errOpenAICyberAccessDenied = errors.New(openAICyberAccessDeniedMessage) //nolint:staticcheck // Preserve the canonical provider message for error classification.
 
 // This specific program/model entitlement rejection describes the request,
 // not the credential's health. Do not rotate accounts or penalize their other

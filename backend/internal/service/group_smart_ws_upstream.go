@@ -19,28 +19,62 @@ type groupSmartWSAttemptKey struct{}
 var errSmartWSAlreadyDispatched = errors.New("smart WS request already dispatched")
 
 type groupSmartWSAttempt struct {
-	sent     atomic.Bool
-	apiKeyID int64
+	sent                atomic.Bool
+	apiKeyID            int64
+	httpFallbackEnabled bool
+	httpFallbackUsed    atomic.Bool
+	httpFallbackPending atomic.Bool
+	transportFailure    atomic.Pointer[smartws.SentError]
+	request             *http.Request
+	proxyURL            string
+	accountID           int64
+	clientContext       context.Context
 }
 
 func beginGroupSmartWSAttempt(ctx context.Context, c *gin.Context) (context.Context, *groupSmartWSAttempt) {
 	attempt := &groupSmartWSAttempt{apiKeyID: getAPIKeyIDFromContext(c)}
+	if c != nil && c.Request != nil {
+		attempt.clientContext = c.Request.Context()
+	} else {
+		attempt.clientContext = ctx
+	}
 	return context.WithValue(ctx, groupSmartWSAttemptKey{}, attempt), attempt
 }
 func finishGroupSmartWSAttempt(attempt *groupSmartWSAttempt, err error) error {
 	if err == nil || attempt == nil || !attempt.sent.Load() {
 		return err
 	}
+	// This provider-scoped error explicitly forbids every handler retry and
+	// account switch. Preserve its 503 mapping without opening replay.
+	if failure, ok := openAIAuthBackendFailure(err); ok && !failure.ShouldRetryNextAccount() && !failure.RetryableOnSameAccount {
+		return err
+	}
 	// Core's normal early-stream failover policy must not replay a WS generation.
 	sentErr := &PluginTransportError{Code: "SMART_WS_REQUEST_SENT",
-		Message: "WS upstream attempt ended after dispatch; automatic replay is disabled", RequestSent: true}
+		Message: "WS upstream attempt ended after dispatch; automatic replay is disabled", RequestSent: true, cause: err}
+	if attempt.httpFallbackUsed.Load() {
+		sentErr.Message = "WS upstream attempt failed; its single HTTP recovery did not complete"
+	}
+	logGroupSmartWSFailure(attempt, sentErr)
 	// Preserve request-error classification without permitting WS replay.
 	return wrapOpenAIInvalidEncryptedContentError(sentErr, isOpenAIInvalidEncryptedContentError(err))
 }
 
-var groupSmartWSUpstreamPool = smartws.NewPool()
+type groupSmartWSPool interface {
+	Try(*http.Request, string, string) (*http.Response, bool, error)
+	Stats() map[string]any
+	Close()
+}
 
-func GroupSmartWSRuntimeStats() map[string]any { return groupSmartWSUpstreamPool.Stats() }
+var groupSmartWSUpstreamPool groupSmartWSPool = smartws.NewPool()
+
+func GroupSmartWSRuntimeStats() map[string]any {
+	stats := groupSmartWSUpstreamPool.Stats()
+	stats["http_fallback_started"] = groupSmartWSHTTPFallbackStarted.Load()
+	stats["http_fallback_completed"] = groupSmartWSHTTPFallbackCompleted.Load()
+	stats["http_fallback_failed"] = groupSmartWSHTTPFallbackFailed.Load()
+	return stats
+}
 
 // CloseGroupSmartWSPool is called after the HTTP server has drained requests.
 func CloseGroupSmartWSPool() { groupSmartWSUpstreamPool.Close() }
@@ -83,12 +117,22 @@ func (s *OpenAIGatewayService) tryGroupSmartWS(request *http.Request, proxyURL s
 	var sent *smartws.SentError
 	if attempt != nil && ((resp != nil && resp.Header.Get("X-Sub2-Upstream-Transport") == "websocket") || errors.As(err, &sent)) {
 		attempt.sent.Store(true)
+		attempt.request = request.Clone(request.Context())
+		attempt.proxyURL = proxyURL
+		attempt.accountID = account.ID
+		if resp != nil && resp.Body != nil {
+			resp.Body = &groupSmartWSFailureBody{ReadCloser: resp.Body, attempt: attempt}
+		}
+		if sent != nil {
+			attempt.transportFailure.Store(sent)
+		}
 	}
 	if errors.As(err, &sent) {
 		return resp, true, &PluginTransportError{
 			Code:        "SMART_WS_DISPATCH_UNCERTAIN",
 			Message:     "WS upstream request may have been sent; automatic replay is disabled",
 			RequestSent: true,
+			cause:       sent,
 		}
 	}
 	return resp, handled, err

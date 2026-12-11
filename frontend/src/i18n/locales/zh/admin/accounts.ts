@@ -456,7 +456,14 @@ export default {
         creditsExhaustedUntil: 'AI Credits 已用尽，预计 {time} 恢复',
         overloadedUntil: '负载过重，重置时间：{time}',
         viewTempUnschedDetails: '查看临时不可调度详情',
-        tempUnschedulableUntil: '预计 {time} 恢复'
+        tempUnschedulableUntil: '预计 {time} 恢复',
+        degraded: '已降智',
+        degradedBadge: '降智',
+        degradedAutoPaused: '降智检测已自动暂停调度',
+        degradedTooltipTitle: '快速降智检测（通用非 BPS）',
+        degradedTooltipCheckedAt: '检测时间：{time}',
+        degradedTooltipPaused: '已由降智检测自动暂停调度',
+        degradedTooltipMarkOnly: '仅标记降智，未自动暂停'
       },
       tempUnschedulable: {
         title: '临时不可调度',
@@ -542,6 +549,10 @@ export default {
         grokLastHeadersSeen: '响应头 {time}',
         passiveSampled: '被动采样',
         activeQuery: '查询',
+        quotaRefreshFailedCached: '刷新失败，当前显示历史额度，不能确认剩余额度。',
+        quotaRefreshFailedUnknown: '刷新失败，当前额度未知。',
+        quotaObservedAt: '额度采样时间：',
+        quotaObservationUnknown: '未知（历史缓存）',
         estimatedTotalCost: '预计总费用 ${cost}',
         estimatedTotalCostTooltip: '根据当前窗口费用和使用率估算达到 100% 使用率时的总费用'
       },

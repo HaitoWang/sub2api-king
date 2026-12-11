@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/ent"
@@ -13,6 +14,26 @@ import (
 // CompareAndSwapGroupSmartWS locks the live group first, then changes one settings
 // row. This prevents deletion/platform changes between validation and persistence.
 func (r *settingRepository) CompareAndSwapGroupSmartWS(ctx context.Context, groupID int64, key string, previous *string, next string) (bool, error) {
+	return r.compareAndSwapOpenAIGroupSetting(ctx, groupID, key, previous, next)
+}
+
+func (r *settingRepository) CompareAndSwapGroup429AutoPause(ctx context.Context, groupID int64, key string, previous *string, next string) (bool, error) {
+	saved, err := r.compareAndSwapOpenAIGroupSetting(ctx, groupID, key, previous, next)
+	if errors.Is(err, service.ErrGroupSmartWSUnsupported) {
+		return false, service.ErrGroup429AutoPauseUnsupported
+	}
+	return saved, err
+}
+
+func (r *settingRepository) CompareAndSwapGroupDegradeCheck(ctx context.Context, groupID int64, key string, previous *string, next string) (bool, error) {
+	saved, err := r.compareAndSwapOpenAIGroupSetting(ctx, groupID, key, previous, next)
+	if errors.Is(err, service.ErrGroupSmartWSUnsupported) {
+		return false, service.ErrGroupDegradeCheckUnsupported
+	}
+	return saved, err
+}
+
+func (r *settingRepository) compareAndSwapOpenAIGroupSetting(ctx context.Context, groupID int64, key string, previous *string, next string) (bool, error) {
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return false, err
