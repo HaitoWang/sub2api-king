@@ -7,7 +7,13 @@
       <div>
         <p class="text-xs font-medium text-gray-500">{{ t('usage.totalRequests') }}</p>
         <p class="text-xl font-bold">{{ stats?.total_requests?.toLocaleString() || '0' }}</p>
-        <p class="text-xs text-gray-400">{{ t('usage.inSelectedRange') }}</p>
+        <div v-if="stats?.ws_requests != null" data-testid="transport-stats" class="flex flex-wrap gap-x-2 text-xs text-gray-500 dark:text-gray-400">
+          <span>WS {{ stats.ws_requests.toLocaleString() }}</span>
+          <span>HTTP {{ (stats.http_requests ?? 0).toLocaleString() }}</span>
+          <span v-if="stats.unknown_transport_requests">{{ t('usage.unknown') }} {{ stats.unknown_transport_requests.toLocaleString() }}</span>
+          <span v-if="stats.prewarmed_requests" class="text-indigo-600 dark:text-indigo-300">{{ t('usage.ofWhichPrewarmed') }} {{ stats.prewarmed_requests.toLocaleString() }}</span>
+        </div>
+        <p v-else class="text-xs text-gray-400">{{ t('usage.inSelectedRange') }}</p>
       </div>
     </div>
     <div class="card p-4 flex items-center gap-3">
@@ -20,41 +26,39 @@
           <span>/</span>
           <span>{{ t('usage.out') }}: {{ formatTokens(stats?.total_output_tokens || 0) }}</span>
           <span>/</span>
-          <span class="group relative inline-flex cursor-help items-center gap-0.5" tabindex="0">
-            <span>{{ cacheLabel() }}: {{ formatTokens(stats?.total_cache_tokens || 0) }}</span>
-            <svg
-              class="h-3.5 w-3.5 text-gray-400"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            <span
-              class="pointer-events-none absolute left-1/2 top-full z-30 mt-2 hidden w-56 -translate-x-1/2 rounded-lg border border-gray-200 bg-white p-3 text-left text-xs text-gray-700 shadow-lg group-hover:block group-focus:block dark:border-dark-600 dark:bg-dark-800 dark:text-dark-200"
-            >
-              <span class="mb-2 block font-medium text-gray-900 dark:text-white">
-                {{ cacheDetailLabel() }}
+          <HelpTooltip width-class="w-56">
+            <template #trigger>
+              <span class="inline-flex cursor-help items-center gap-0.5">
+                <span>{{ cacheLabel() }}: {{ formatTokens(stats?.total_cache_tokens || 0) }}</span>
+                <svg
+                  class="h-3.5 w-3.5 text-gray-400"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
               </span>
-              <span class="flex items-center justify-between gap-3">
-                <span>{{ t('usage.cacheCreationTokensLabel') }}</span>
-                <span class="tabular-nums">
-                  {{ formatTokens(stats?.total_cache_creation_tokens || 0) }}
-                </span>
-              </span>
-              <span class="mt-1 flex items-center justify-between gap-3">
-                <span>{{ t('usage.cacheReadTokensLabel') }}</span>
-                <span class="tabular-nums">
-                  {{ formatTokens(stats?.total_cache_read_tokens || 0) }}
-                </span>
+            </template>
+            <span class="mb-2 block font-medium">{{ cacheDetailLabel() }}</span>
+            <span class="flex items-center justify-between gap-3 text-gray-300">
+              <span>{{ t('usage.cacheCreationTokensLabel') }}</span>
+              <span class="tabular-nums">
+                {{ formatTokens(stats?.total_cache_creation_tokens || 0) }}
               </span>
             </span>
-          </span>
+            <span class="mt-1 flex items-center justify-between gap-3 text-gray-300">
+              <span>{{ t('usage.cacheReadTokensLabel') }}</span>
+              <span class="tabular-nums">
+                {{ formatTokens(stats?.total_cache_read_tokens || 0) }}
+              </span>
+            </span>
+          </HelpTooltip>
         </p>
       </div>
     </div>
@@ -94,6 +98,7 @@ import { useI18n } from 'vue-i18n'
 import type { AdminUsageStatsResponse } from '@/api/admin/usage'
 import type { UsageStatsResponse } from '@/types'
 import Icon from '@/components/icons/Icon.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 
 const props = withDefaults(defineProps<{
   stats: (AdminUsageStatsResponse | UsageStatsResponse) | null

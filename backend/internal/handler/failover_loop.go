@@ -55,6 +55,13 @@ const (
 // 语义上等同于「无可用账号」：候选账号都不满足分组的利润约束。
 const profitVetoExhaustedMessage = "No available accounts: all candidates rejected by group profit control"
 
+func appendUpstreamRetryAfterField(fields []zap.Field, failoverErr *service.UpstreamFailoverError) []zap.Field {
+	if failoverErr != nil && failoverErr.UpstreamRetryAfter > 0 {
+		return append(fields, zap.Duration("upstream_retry_after", failoverErr.UpstreamRetryAfter))
+	}
+	return fields
+}
+
 func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryCount int) time.Duration {
 	if failoverErr == nil {
 		return sameAccountRetryDelay
@@ -76,6 +83,19 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 	return delay
 }
 
+// wsSameAccountRetryAllowed preserves the WebSocket retry contract: an OAuth
+// 429 deadline or a request-scoped transient failure may use the existing
+// retry budget. The caller checks that the current turn can be replayed.
+func wsSameAccountRetryAllowed(c *gin.Context, account *service.Account, failoverErr *service.UpstreamFailoverError, retryCount int) bool {
+	if account == nil || failoverErr == nil {
+		return false
+	}
+	if (failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero()) && !failoverErr.RequestScopedTransient {
+		return false
+	}
+	return sameAccountRetryAllowed(failoverErr, retryCount, openAI429SameAccountRetryLimit(c, failoverErr, account))
+}
+
 func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCount, retryLimit int) bool {
 	if failoverErr == nil || !failoverErr.RetryableOnSameAccount {
 		return false
@@ -83,18 +103,8 @@ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCo
 	if !sameAccountRetryDeadlineAllows(failoverErr) {
 		return false
 	}
-	// Error-specific caps (Grok capacity/stream-idle) remain hard limits even
-	// when the error also carries a freshly reconstructed deadline.
-	if failoverErr.SameAccountRetryMax > 0 {
-		if retryLimit <= 0 {
-			return false
-		}
-		if failoverErr.SameAccountRetryMax < retryLimit {
-			retryLimit = failoverErr.SameAccountRetryMax
-		}
-		return retryCount < retryLimit
-	}
-	return retryLimit > 0 && retryCount < retryLimit
+	limit := cappedSameAccountRetries(failoverErr, retryLimit)
+	return limit > 0 && retryCount < limit
 }
 
 // sameAccountRetryDeadlineAllows prevents a retry from starting after the
@@ -103,17 +113,38 @@ func sameAccountRetryDeadlineAllows(failoverErr *service.UpstreamFailoverError) 
 	return failoverErr == nil || failoverErr.SameAccountRetryDeadline.IsZero() || time.Now().Before(failoverErr.SameAccountRetryDeadline)
 }
 
+// The request's deadline and count cap apply together. Keep the log and
+// retry decision on the same cap, including an explicit zero and per-error limits.
+func cappedSameAccountRetries(failoverErr *service.UpstreamFailoverError, retryLimit int) int {
+	if failoverErr != nil && failoverErr.SameAccountRetryMax > 0 {
+		return min(retryLimit, failoverErr.SameAccountRetryMax)
+	}
+	return retryLimit
+}
+
+func sameAccountRetryLogLimit(failoverErr *service.UpstreamFailoverError, retryLimit int) int {
+	return cappedSameAccountRetries(failoverErr, retryLimit)
+}
+
+// A remaining window does not grant attempts beyond the retry cap.
+func sameAccountRetryBudgetRemaining(failoverErr *service.UpstreamFailoverError) time.Duration {
+	if failoverErr == nil || failoverErr.SameAccountRetryDeadline.IsZero() {
+		return 0
+	}
+	remaining := time.Until(failoverErr.SameAccountRetryDeadline)
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining
+}
+
 // effectiveSameAccountRetryLimit applies an error-specific cap without
 // overriding an explicit account setting of zero (which disables retries).
 func effectiveSameAccountRetryLimit(failoverErr *service.UpstreamFailoverError, account *service.Account) int {
 	if account == nil {
 		return 0
 	}
-	limit := account.GetPoolModeRetryCount()
-	if limit > 0 && failoverErr != nil && failoverErr.SameAccountRetryMax > 0 && failoverErr.SameAccountRetryMax < limit {
-		return failoverErr.SameAccountRetryMax
-	}
-	return limit
+	return cappedSameAccountRetries(failoverErr, account.GetPoolModeRetryCount())
 }
 
 // FailoverState 跨循环迭代共享的 failover 状态
@@ -215,13 +246,15 @@ func (s *FailoverState) HandleFailoverError(
 	if sameAccountRetry {
 		s.SameAccountRetryCount[accountID]++
 		retryDelay := sameAccountRetryDelayFor(failoverErr, s.SameAccountRetryCount[accountID])
-		logger.FromContext(ctx).Warn("gateway.failover_same_account_retry",
+		retryFields := appendUpstreamRetryAfterField([]zap.Field{
 			zap.Int64("account_id", accountID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
 			zap.Int("same_account_retry_count", s.SameAccountRetryCount[accountID]),
-			zap.Int("same_account_retry_max", retryLimit),
+			zap.Int("same_account_retry_max", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 			zap.Duration("retry_delay", retryDelay),
-		)
+			zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+		}, failoverErr)
+		logger.FromContext(ctx).Warn("gateway.failover_same_account_retry", retryFields...)
 		if !sleepWithContext(ctx, retryDelay) {
 			return FailoverCanceled
 		}
@@ -243,12 +276,13 @@ func (s *FailoverState) HandleFailoverError(
 
 	// 递增切换计数
 	s.SwitchCount++
-	logger.FromContext(ctx).Warn("gateway.failover_switch_account",
+	switchFields := appendUpstreamRetryAfterField([]zap.Field{
 		zap.Int64("account_id", accountID),
 		zap.Int("upstream_status", failoverErr.StatusCode),
 		zap.Int("switch_count", s.SwitchCount),
 		zap.Int("max_switches", s.MaxSwitches),
-	)
+	}, failoverErr)
+	logger.FromContext(ctx).Warn("gateway.failover_switch_account", switchFields...)
 
 	// Antigravity 平台换号线性递增延时
 	if platform == service.PlatformAntigravity {

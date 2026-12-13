@@ -22,6 +22,7 @@ type usageStatsCacheKeyData struct {
 	RequestType           *int16 `json:"request_type"`
 	Stream                *bool  `json:"stream"`
 	NativeCompactionV2    *bool  `json:"native_compaction_v2"`
+	UpstreamTransport     string `json:"upstream_transport,omitempty"`
 	BillingType           *int8  `json:"billing_type"`
 	UpstreamModelMismatch *bool  `json:"upstream_model_mismatch"`
 }
@@ -36,17 +37,17 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 		end = filters.EndTime.UTC().Format(time.RFC3339)
 	}
 	return mustMarshalDashboardCacheKey(usageStatsCacheKeyData{
-		StartTime:             start,
-		EndTime:               end,
-		UserID:                filters.UserID,
-		APIKeyID:              filters.APIKeyID,
-		AccountID:             filters.AccountID,
-		GroupID:               filters.GroupID,
-		Model:                 filters.Model,
-		BillingMode:           filters.BillingMode,
-		RequestType:           filters.RequestType,
-		Stream:                filters.Stream,
-		NativeCompactionV2:    filters.NativeCompactionV2,
+		StartTime:          start,
+		EndTime:            end,
+		UserID:             filters.UserID,
+		APIKeyID:           filters.APIKeyID,
+		AccountID:          filters.AccountID,
+		GroupID:            filters.GroupID,
+		Model:              filters.Model,
+		BillingMode:        filters.BillingMode,
+		RequestType:        filters.RequestType,
+		Stream:             filters.Stream,
+		NativeCompactionV2: filters.NativeCompactionV2, UpstreamTransport: filters.UpstreamTransport,
 		BillingType:           filters.BillingType,
 		UpstreamModelMismatch: filters.UpstreamModelMismatch,
 	})

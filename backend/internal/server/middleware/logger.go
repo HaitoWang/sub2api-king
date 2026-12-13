@@ -6,6 +6,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
@@ -67,6 +68,14 @@ func Logger() gin.HandlerFunc {
 				zap.String("ingress_reject_reason", string(reason)),
 				zap.Bool(logger.OpsSystemLogSkipField, true),
 			)
+		}
+		route := service.RequestUpstreamRoute(c)
+		if route.Transport != "" || route.Detail != "" {
+			fields = append(fields, zap.String("upstream_transport", route.Transport),
+				zap.String("upstream_transport_detail", route.Detail), zap.Int64("upstream_account_id", route.AccountID))
+			if route.RetryAfterMS > 0 {
+				fields = append(fields, zap.Int64("upstream_retry_after_ms", route.RetryAfterMS))
+			}
 		}
 		if hasAccountID && accountID > 0 {
 			fields = append(fields, zap.Int64("account_id", accountID))

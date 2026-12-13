@@ -31,7 +31,9 @@ func (h *SettingHandler) GetGroupSmartWS(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, gin.H{"enabled": policy.Enabled, "revision": policy.Revision, "runtime": service.GroupSmartWSRuntimeStats()})
+	runtime := service.GroupSmartWSRuntimeStats()
+	runtime["prewarm_target"] = h.settingService.SmartWSPrewarmTarget()
+	response.Success(c, gin.H{"enabled": policy.Enabled, "revision": policy.Revision, "runtime": runtime})
 }
 
 func (h *SettingHandler) UpdateGroupSmartWS(c *gin.Context) {

@@ -143,7 +143,9 @@ func (h *OpenAIGatewayHandler) allowOpenAI429Recovery(c *gin.Context, account *s
 	if budget.allow(account, err, sameAccountCount, retryLimit, time.Now()) {
 		return true
 	}
+	route := service.RequestUpstreamRoute(c)
 	requestLogger(c, "handler.openai_gateway").Warn("openai.429_recovery_exhausted",
+		zap.String("upstream_transport", route.Transport), zap.String("upstream_transport_detail", route.Detail), zap.Int64("upstream_retry_after_ms", route.RetryAfterMS),
 		zap.Int64("account_id", account.ID), zap.Int("max_retries", retryLimit),
 		zap.Duration("recovery_window", openAI429RecoveryWindow))
 	return false

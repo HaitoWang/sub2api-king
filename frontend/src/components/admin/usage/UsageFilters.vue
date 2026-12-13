@@ -127,7 +127,10 @@
           <Select v-model="filters.request_type" :options="requestTypeOptions" @change="emitChange" />
         </div>
 
-        <!-- Native compaction is independent of the transport request type. -->
+        <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
+          <label class="input-label">{{ t('usage.upstreamTransport') }}</label>
+          <Select v-model="filters.upstream_transport" :options="transportOptions" @change="emitChange" />
+        </div>
         <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
           <label class="input-label">{{ t('usage.compactionFilter') }}</label>
           <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="emitChange" />
@@ -186,7 +189,7 @@
         </button>
         <slot name="after-reset" />
         <template v-if="mode === 'usage'">
-          <button type="button" @click="$emit('cleanup')" class="btn btn-danger">
+          <button type="button" @click="$emit('cleanup')" class="btn btn-danger" :disabled="!!filters.upstream_transport" :title="filters.upstream_transport ? t('usage.transportCleanupHint') : undefined">
             {{ t('admin.usage.cleanup.button') }}
           </button>
           <button type="button" @click="$emit('export')" :disabled="exporting" class="btn btn-primary">
@@ -280,6 +283,15 @@ const requestTypeOptions = ref<SelectOption[]>([
   { value: 'cyber', label: t('usage.cyber') }
 ])
 
+const transportOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('usage.allTransports') },
+  { value: 'ws', label: 'WS' },
+  { value: 'http', label: 'HTTP' },
+  { value: 'reused', label: t('usage.wsReused') },
+  { value: 'idle_reused', label: t('usage.wsIdleReused') },
+  { value: 'prewarmed', label: t('usage.prewarmed') },
+  { value: 'unknown', label: t('usage.unknown') },
+])
 const compactionOptions = ref<SelectOption[]>([
   { value: null, label: t('usage.allCompactionTypes') },
   { value: true, label: t('usage.compactionOnly') }

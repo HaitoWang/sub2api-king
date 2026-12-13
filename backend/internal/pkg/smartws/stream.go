@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -23,7 +24,9 @@ type eventBody struct {
 	mu                           sync.Mutex
 	buffer                       []byte
 	terminal, successful, closed bool
+	bound                        bool
 	responseID                   string
+	metadata                     turnHeaders
 	outputObserved               bool
 	stop                         chan struct{}
 	once                         sync.Once
@@ -45,6 +48,7 @@ func (b *eventBody) Close() error {
 		b.mu.Lock()
 		b.closed = true
 		reuse := b.terminal && b.successful && len(b.buffer) == 0 && b.ctx.Err() == nil
+		b.lease.pin = b.bound
 		id := b.responseID
 		b.mu.Unlock()
 		close(b.stop)
@@ -194,6 +198,10 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 			id = event.Response.ID
 		}
 		b.mu.Lock()
+		if b.lease.idleKey != "" && !b.bound && bindsIndependentSocket(event.Type, next.data) {
+			b.bound = true
+			b.pool.count("idle_reuse_response_bound")
+		}
 		current := b.responseID
 		b.mu.Unlock()
 		if event.Type == "response.created" {
@@ -215,6 +223,12 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 		}
 		if current != "" && id != "" && id != current {
 			return b.failure("upstream response ID mismatch")
+		}
+		switch event.Type {
+		case "codex.rate_limits", "codex.response.metadata", "response.metadata":
+			b.mu.Lock()
+			b.metadata.observe(event.Type, next.data, time.Now().Unix())
+			b.mu.Unlock()
 		}
 		// Only lifecycle/control events may precede a recoverable transport
 		// failure. Unknown events, tool calls and terminal outcomes fail closed.
@@ -267,8 +281,7 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 }
 
 // Codex sends these connection/request control envelopes before response.created.
-// Preserve them as SSE (including metadata headers) without treating them as
-// generation ownership or copying their fields into mutable HTTP headers.
+// Keep the original SSE events independent of per-turn accounting.
 func isControlEvent(kind string) bool {
 	switch kind {
 	case "codex.rate_limits", "codex.response.metadata", "responsesapi.websocket_timing":

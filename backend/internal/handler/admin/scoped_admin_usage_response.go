@@ -48,6 +48,8 @@ func scopedAdminUsageLogResponse(record *service.UsageLog) gin.H {
 		"request_type":                 usage.RequestType,
 		"stream":                       usage.Stream,
 		"openai_ws_mode":               usage.OpenAIWSMode,
+		"upstream_transport":           usage.UpstreamTransport,
+		"upstream_transport_detail":    usage.UpstreamTransportDetail,
 		"native_compaction_v2":         usage.NativeCompactionV2,
 		"duration_ms":                  usage.DurationMs,
 		"first_token_ms":               usage.FirstTokenMs,

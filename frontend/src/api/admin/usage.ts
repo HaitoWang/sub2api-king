@@ -5,11 +5,11 @@
 
 import { apiClient } from '../client'
 import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
-import type { EndpointStat } from '@/types'
+import type { EndpointStat, UsageTransportFilter, UsageTransportStats } from '@/types'
 
 // ==================== Types ====================
 
-export interface AdminUsageStatsResponse {
+export interface AdminUsageStatsResponse extends UsageTransportStats {
   total_requests: number
   total_input_tokens: number
   total_output_tokens: number
@@ -124,6 +124,7 @@ export async function getStats(params: {
   model?: string
   request_type?: UsageRequestType
   stream?: boolean
+  upstream_transport?: UsageTransportFilter
   native_compaction_v2?: boolean | null
   upstream_model_mismatch?: boolean
   period?: string

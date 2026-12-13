@@ -10,6 +10,16 @@
         {{ t('admin.groups.smartWS.enable') }}
       </label>
       <p class="text-sm text-gray-500">{{ t('admin.groups.smartWS.hint') }}</p>
+      <div v-if="policy?.runtime?.prewarm_target != null" data-testid="prewarm-stats" class="rounded-lg bg-gray-50 p-3 text-sm dark:bg-dark-800">
+        <p class="font-medium">{{ t('admin.groups.smartWS.prewarmTitle') }}</p>
+        <p class="mt-1 text-xs text-gray-500">{{ t('admin.groups.smartWS.prewarmHint', { count: policy.runtime.prewarm_target }) }}</p>
+        <dl class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div v-for="item in prewarmMetrics" :key="item.label">
+            <dt class="text-xs text-gray-500">{{ item.label }}</dt>
+            <dd class="mt-1 font-semibold tabular-nums">{{ item.count.toLocaleString() }}</dd>
+          </div>
+        </dl>
+      </div>
     </div>
     <template #footer>
       <button class="btn btn-secondary" :disabled="saving" @click="close">{{ t('common.cancel') }}</button>
@@ -19,7 +29,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { getSmartWS, setSmartWS, type SmartWSPolicy } from '@/api/admin/groups'
@@ -33,6 +43,20 @@ const enabled = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
+const prewarmMetrics = computed(() => [
+  { label: t('admin.groups.smartWS.ready'), count: policy.value?.runtime?.prewarm_ready ?? 0 },
+  { label: t('admin.groups.smartWS.connecting'), count: policy.value?.runtime?.prewarm_connecting ?? 0 },
+  { label: t('admin.groups.smartWS.claimed'), count: policy.value?.runtime?.prewarm_claimed ?? 0 },
+  { label: t('admin.groups.smartWS.failed'), count: policy.value?.runtime?.prewarm_failed ?? 0 },
+  { label: t('admin.groups.smartWS.tlsReady'), count: policy.value?.runtime?.prewarm_tls_ready ?? 0 },
+  { label: t('admin.groups.smartWS.tlsClaimed'), count: policy.value?.runtime?.prewarm_tls_claimed ?? 0 },
+  { label: t('admin.groups.smartWS.opened'), count: policy.value?.runtime?.prewarm_opened ?? 0 },
+  { label: t('admin.groups.smartWS.refused'), count: policy.value?.runtime?.prewarm_refused ?? 0 },
+  { label: t('admin.groups.smartWS.available'), count: policy.value?.runtime?.idle_reuse_available ?? 0 },
+  { label: t('admin.groups.smartWS.eligible'), count: policy.value?.runtime?.idle_reuse_eligible ?? 0 },
+  { label: t('usage.wsIdleReused'), count: policy.value?.runtime?.idle_reuse_hits ?? 0 },
+  { label: t('usage.wsReused'), count: policy.value?.runtime?.exact_reuse_hits ?? 0 },
+])
 let generation = 0
 
 watch(() => [props.show, props.group?.id] as const, async ([show, id]) => {

@@ -123,6 +123,7 @@ type SettingService struct {
 	group429AutoPauseSF         singleflight.Group
 	groupDegradeCheckCache      sync.Map
 	groupDegradeCheckSF         singleflight.Group
+	smartWSCapacityMu           sync.Mutex
 	groupSmartWSMu              sync.Mutex
 	groupSmartWSCache           map[int64]groupSmartWSCacheEntry
 	scopedAdminKeyRepo          ScopedAdminKeyRepository

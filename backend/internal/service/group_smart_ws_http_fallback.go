@@ -134,6 +134,7 @@ func (s *OpenAIGatewayService) doGroupSmartWSHTTPFallback(next *http.Request, ac
 	ctx, cancel := context.WithCancel(req.Context())
 	stop := context.AfterFunc(attempt.clientContext, cancel)
 	cleanup := func() { stop(); cancel() }
+	attempt.recordRoute("http", "ws_recovery")
 	resp, err := s.httpUpstream.Do(req.WithContext(ctx), attempt.proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		_ = body.Close()

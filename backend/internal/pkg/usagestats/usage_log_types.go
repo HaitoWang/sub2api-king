@@ -192,8 +192,9 @@ type UserBreakdownDimension struct {
 	AccountID          int64  // filter by account_id (>0 to enable)
 	RequestType        *int16 // filter by request_type (non-nil to enable)
 	Stream             *bool  // filter by stream flag (non-nil to enable)
-	NativeCompactionV2 *bool  // filter by native compaction v2 flag (non-nil to enable)
-	BillingType        *int8  // filter by billing_type (non-nil to enable)
+	UpstreamTransport  string
+	NativeCompactionV2 *bool // filter by native compaction v2 flag (non-nil to enable)
+	BillingType        *int8 // filter by billing_type (non-nil to enable)
 	// SortBy 指定排序列(空 = 默认按 actual_cost)。合法值由 repo 层 allowlist 校验。
 	SortBy string
 }
@@ -280,6 +281,7 @@ type UsageLogFilters struct {
 	ModelFilterSource     string
 	RequestType           *int16
 	Stream                *bool
+	UpstreamTransport     string
 	NativeCompactionV2    *bool
 	BillingType           *int8
 	BillingMode           string
@@ -292,6 +294,10 @@ type UsageLogFilters struct {
 
 // UsageStats represents usage statistics
 type UsageStats struct {
+	WSRequests               int64          `json:"ws_requests"`
+	HTTPRequests             int64          `json:"http_requests"`
+	PrewarmedRequests        int64          `json:"prewarmed_requests"`
+	UnknownTransportRequests int64          `json:"unknown_transport_requests"`
 	TotalRequests            int64          `json:"total_requests"`
 	TotalInputTokens         int64          `json:"total_input_tokens"`
 	TotalOutputTokens        int64          `json:"total_output_tokens"`

@@ -238,7 +238,8 @@ func handshakeResponseHeaders(resp *http.Response) http.Header {
 		case "x-codex-turn-state", "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests",
 			"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens",
 			"x-codex-primary-used-percent", "x-codex-primary-window-minutes", "x-codex-primary-reset-after-seconds",
-			"x-codex-secondary-used-percent", "x-codex-secondary-window-minutes", "x-codex-secondary-reset-after-seconds":
+			"x-codex-secondary-used-percent", "x-codex-secondary-window-minutes", "x-codex-secondary-reset-after-seconds",
+			"x-codex-primary-over-secondary-limit-percent":
 			out[name] = append([]string(nil), values...)
 		}
 	}

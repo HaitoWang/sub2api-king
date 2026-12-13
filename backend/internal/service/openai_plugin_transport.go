@@ -8,10 +8,12 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
-func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (resp *http.Response, err error) {
+	attempt, _ := request.Context().Value(groupSmartWSAttemptKey{}).(*groupSmartWSAttempt)
+	defer func() { attempt.publishRoute(account.ID, resp) }()
 	// Compact/model fallback loops may retry inside Forward. Once a WS message
 	// has been dispatched, even an internal retry must not generate it twice.
-	if attempt, _ := request.Context().Value(groupSmartWSAttemptKey{}).(*groupSmartWSAttempt); attempt != nil && attempt.sent.Load() {
+	if attempt != nil && attempt.sent.Load() {
 		if attempt.httpFallbackPending.CompareAndSwap(true, false) {
 			return s.doGroupSmartWSHTTPFallback(request, account, attempt)
 		}
@@ -25,6 +27,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 		proxyURL = resolved
 	}
 
+	attempt.recordRoute("http", "direct")
 	if response, handled, err := s.tryGroupSmartWS(request, proxyURL, account); handled {
 		return response, err
 	}
@@ -32,8 +35,14 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
 		if handled {
+			attempt.recordRoute("", "plugin")
 			return response, err
 		}
+	}
+	// Compress only what goes over the wire, after every step that reads or
+	// rewrites the body (including plugins) has run.
+	if err := applyCodexRequestCompression(request, account); err != nil {
+		return nil, err
 	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }

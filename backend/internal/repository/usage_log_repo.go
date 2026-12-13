@@ -199,6 +199,32 @@ func appendRequestTypeOrStreamQueryFilter(query string, args []any, requestType 
 	return query, args
 }
 
+func usageTransportCondition(transport, alias string) string {
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	column := prefix + "upstream_transport"
+	switch transport {
+	case "":
+		return ""
+	case "ws":
+		return column + " = 'ws'"
+	case "http":
+		return column + " = 'http'"
+	case "idle_reused":
+		return column + " = 'ws' AND " + prefix + "upstream_transport_detail = 'idle_reused'"
+	case "reused":
+		return column + " = 'ws' AND " + prefix + "upstream_transport_detail = 'reused'"
+	case "prewarmed":
+		return column + " = 'ws' AND " + prefix + "upstream_transport_detail = 'prewarmed'"
+	case "unknown":
+		return column + " IS NULL"
+	default:
+		return "FALSE"
+	}
+}
+
 func appendNativeCompactionV2WhereCondition(conditions []string, args []any, nativeCompactionV2 *bool, alias string) ([]string, []any) {
 	if nativeCompactionV2 == nil {
 		return conditions, args

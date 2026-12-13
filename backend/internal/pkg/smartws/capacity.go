@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -15,9 +16,9 @@ const (
 )
 
 type accountState struct {
-	used             time.Time
-	sockets, opening int
-	waiters          []*capacityWaiter
+	used                     time.Time
+	sockets, opening, spares int
+	waiters                  []*capacityWaiter
 }
 type capacityWaiter struct {
 	key     string
@@ -66,6 +67,67 @@ func (p *Pool) accountLocked(key string, now time.Time) *accountState {
 	p.accounts[key] = st
 	return st
 }
+
+// SetCapacityLimits changes admission without interrupting in-flight leases.
+// Reclaim excess idle sockets oldest first, and close them outside the lock.
+func (p *Pool) SetCapacityLimits(perAccount, total int) {
+	if perAccount < 1 || total < perAccount {
+		return
+	}
+	p.mu.Lock()
+	if p.closed || (p.config.perAccount == perAccount && p.config.hardCapacity == total) {
+		p.mu.Unlock()
+		return
+	}
+	shrink := perAccount < p.config.perAccount || total < p.config.hardCapacity
+	p.config.perAccount, p.config.hardCapacity = perAccount, total
+	var stale []*connection
+	if shrink {
+		for key, plan := range p.warm {
+			st := p.accounts[key]
+			if plan.network != nil && (st == nil || st.sockets+st.opening >= perAccount || len(p.connections)+p.opening+p.networkReady > total) {
+				p.dropNetworkLocked(plan)
+			}
+		}
+		var idle []*connection
+		for c := range p.connections {
+			if c.active == nil {
+				idle = append(idle, c)
+			}
+		}
+		slices.SortFunc(idle, func(a, b *connection) int { return a.used.Compare(b.used) })
+		// Enforce each account first so a busy account cannot cause unrelated
+		// idle connections to be discarded unnecessarily.
+		for _, c := range idle {
+			st := p.accounts[c.accountKey]
+			if st != nil && st.sockets+st.opening > perAccount && p.detachLocked(c) {
+				stale = append(stale, c)
+			}
+		}
+		for _, c := range idle {
+			if len(p.connections)+p.opening <= total {
+				break
+			}
+			if p.detachLocked(c) {
+				stale = append(stale, c)
+			}
+		}
+	}
+	p.signalLocked()
+	p.mu.Unlock()
+	closeDetached(stale)
+}
+
+// Reservations made before a reduction may finish, but must not replenish an
+// over-budget pool. The caller holds p.mu and the socket is still counted.
+func (p *Pool) overLimitLocked(account string) bool {
+	if !p.config.adaptive {
+		return false
+	}
+	st := p.accounts[account]
+	return len(p.connections)+p.opening > p.config.hardCapacity || (st != nil && st.sockets+st.opening > p.config.perAccount)
+}
+
 func (p *Pool) capacityLocked(now time.Time) (int, int) {
 	accounts := 0
 	for _, st := range p.accounts {
@@ -75,13 +137,12 @@ func (p *Pool) capacityLocked(now time.Time) (int, int) {
 	}
 	capacity := p.config.capacity
 	if p.config.adaptive {
-		scaled := accounts * p.config.perAccount
-		if scaled > capacity {
-			capacity = scaled
+		// Check before multiplying so even a very large configured limit
+		// cannot wrap the dynamic capacity back to the minimum.
+		if accounts > 0 && p.config.perAccount > p.config.hardCapacity/accounts {
+			return p.config.hardCapacity, accounts
 		}
-		if capacity > p.config.hardCapacity {
-			capacity = p.config.hardCapacity
-		}
+		capacity = min(p.config.hardCapacity, max(capacity, accounts*p.config.perAccount))
 	}
 	return capacity, accounts
 }
@@ -96,6 +157,7 @@ func (p *Pool) detachLocked(c *connection) bool {
 	if _, exists := p.connections[c]; !exists {
 		return false
 	}
+	p.removeIdleLocked(c)
 	delete(p.connections, c)
 	delete(p.connectionsByKey[c.key], c)
 	if len(p.connectionsByKey[c.key]) == 0 {
@@ -103,6 +165,9 @@ func (p *Pool) detachLocked(c *connection) bool {
 	}
 	if st := p.accounts[c.accountKey]; st != nil {
 		st.sockets--
+		if c.reserve != nil {
+			st.spares--
+		}
 	}
 	return true
 }
@@ -228,6 +293,7 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 		}
 		if p.closed {
 			p.removeWaiterLocked(state, waiter)
+			l.route = "pool_closed"
 			p.counters["pool_closed"]++
 			p.mu.Unlock()
 			return nil, nil, nil
@@ -238,6 +304,7 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 		var stale []*connection
 		state = p.accountLocked(account, now)
 		if state == nil {
+			l.route = "account_state_full"
 			p.fallbackCountLocked("account_state_full")
 			p.mu.Unlock()
 			closeDetached(stale)
@@ -251,18 +318,45 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 				continue
 			}
 			keyCount++
-			if reusable && item.reusable && item.active == nil &&
-				(found == nil || item.used.After(found.used)) {
+			if item.idleKey != "" && item.idleKey != l.idleKey {
+				continue
+			}
+			if item.reserve != nil && (l.profile != item.reserve.profile || !p.spareAllowedLocked(account, capability, now)) {
+				continue
+			}
+			// Keep the existing session hot. Its unused private spare is
+			// for overlapping turns when no ordinary socket is available.
+			if reusable && item.reusable && item.active == nil && l.fits(item) &&
+				(found == nil || (found.reserve != nil && item.reserve == nil) || ((found.reserve == nil) == (item.reserve == nil) && item.used.After(found.used))) {
 				found = item
 			}
 		}
 		if len(stale) > 0 {
 			p.signalLocked()
 		}
-		if found != nil && p.reuseTurnLocked(state, waiter, key) {
+		canReuse := p.reuseTurnLocked(state, waiter, key)
+		if found == nil && canReuse {
+			found = p.compatibleIdleLocked(l, key, account, capability, keyCount, now)
+			if found != nil {
+				l.route = "idle_reused"
+				p.counters["idle_reuse_hits"]++
+			}
+		}
+		if found != nil && canReuse {
+			p.removeIdleLocked(found)
 			found.active = l
 			p.active++
-			p.counters["reused"]++
+			if l.route == "" {
+				l.route = "reused"
+			}
+			if found.reserve != nil {
+				p.consumeWarmLocked(found, l)
+			} else {
+				p.counters["reused"]++
+				if l.route == "reused" {
+					p.counters["exact_reuse_hits"]++
+				}
+			}
 			if now.Sub(found.used) >= 60*time.Second {
 				p.counters["reused_after_60s_idle"]++
 			}
@@ -280,6 +374,22 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 			closeDetached(stale)
 			return found, nil, nil
 		}
+		if l.reserveKey != "" && (l.idleKey != "" || !reusable || keyCount == 0) && keyCount < p.config.perKey && canReuse && !p.negative[capability].After(now) {
+			if c := p.claimWarmLocked(l, key, reusable, now); c != nil {
+				p.removeWaiterLocked(state, waiter)
+				p.mu.Unlock()
+				closeDetached(stale)
+				return c, nil, nil
+			}
+		}
+		if l.oversized {
+			p.removeWaiterLocked(state, waiter)
+			l.route = "request_too_large"
+			p.fallbackCountLocked(l.route)
+			p.mu.Unlock()
+			closeDetached(stale)
+			return nil, nil, nil
+		}
 		reason := ""
 		delay := 100 * time.Millisecond
 		var victim *connection
@@ -290,6 +400,10 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 			reason = "unsupported_cached"
 		case len(state.waiters) > 0 && state.waiters[0] != waiter:
 			reason = "admission_fairness"
+		case p.config.adaptive && len(p.connections)+p.opening > p.config.hardCapacity:
+			reason = "global_capacity_full"
+		case p.config.adaptive && state.sockets+state.opening > p.config.perAccount:
+			reason = "account_capacity_full"
 		case keyCount >= p.config.perKey:
 			reason = "identity_capacity_full"
 		case p.config.adaptive && state.sockets+state.opening >= p.config.perAccount:
@@ -322,6 +436,7 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 						p.counters["idle_reclaimed_under_30s"]++
 					}
 				}
+				p.reserveNetworkLocked(l, account, capacity, now)
 				p.opening++
 				p.openingKeys[key]++
 				state.opening++
@@ -363,6 +478,7 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 				p.counters["wait_timeout"]++
 			}
 			p.removeWaiterLocked(state, waiter)
+			l.route = reason
 			p.fallbackCountLocked(reason)
 			p.mu.Unlock()
 			closeDetached(stale)
@@ -371,6 +487,7 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 		if waiter == nil {
 			if p.waiting >= p.config.maxWaiters || len(state.waiters) >= p.config.accountWaiters {
 				p.counters["wait_queue_full"]++
+				l.route = reason
 				p.fallbackCountLocked(reason)
 				p.mu.Unlock()
 				closeDetached(stale)
@@ -378,6 +495,7 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 			}
 			if l.requestBytes > p.config.maxWaitingBytes-p.waitingBytes {
 				p.counters["wait_bytes_full"]++
+				l.route = reason
 				p.fallbackCountLocked(reason)
 				p.mu.Unlock()
 				closeDetached(stale)

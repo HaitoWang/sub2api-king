@@ -169,8 +169,10 @@ func (s *SettingService) groupDegradeCheckPolicy(ctx context.Context, groupID in
 	if s == nil || s.settingRepo == nil || groupID <= 0 {
 		return defaultGroupDegradeCheckPolicy(), nil
 	}
-	if c, ok := s.groupDegradeCheckCache.Load(groupID); ok && time.Now().Before(c.(groupDegradeCheckCacheEntry).expires) {
-		return c.(groupDegradeCheckCacheEntry).policy, nil
+	if cached, ok := s.groupDegradeCheckCache.Load(groupID); ok {
+		if entry, valid := cached.(groupDegradeCheckCacheEntry); valid && time.Now().Before(entry.expires) {
+			return entry.policy, nil
+		}
 	}
 	value, err, _ := s.groupDegradeCheckSF.Do(strconv.FormatInt(groupID, 10), func() (any, error) {
 		dbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -188,5 +190,9 @@ func (s *SettingService) groupDegradeCheckPolicy(ctx context.Context, groupID in
 	if err != nil {
 		return defaultGroupDegradeCheckPolicy(), err
 	}
-	return value.(GroupDegradeCheckPolicy), nil
+	policy, valid := value.(GroupDegradeCheckPolicy)
+	if !valid {
+		return defaultGroupDegradeCheckPolicy(), ErrGroupDegradeCheckUnavailable
+	}
+	return policy, nil
 }

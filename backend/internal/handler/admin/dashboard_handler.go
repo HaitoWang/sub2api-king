@@ -262,6 +262,11 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 			return
 		}
 	}
+	transport, err := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
 		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
@@ -273,7 +278,7 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 		return
 	}
 
-	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, nativeCompactionV2, transport, billingType, upstreamModelMismatch)
 	if err != nil {
 		response.Error(c, 500, "Failed to get usage trend")
 		return
@@ -354,6 +359,11 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 			return
 		}
 	}
+	transport, err := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
 		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
@@ -365,7 +375,7 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 		return
 	}
 
-	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, modelSource, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, modelSource, requestType, stream, nativeCompactionV2, transport, billingType, upstreamModelMismatch)
 	if err != nil {
 		response.Error(c, 500, "Failed to get model statistics")
 		return
@@ -436,6 +446,11 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 			return
 		}
 	}
+	transport, err := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
 		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
@@ -447,7 +462,7 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 		return
 	}
 
-	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, nativeCompactionV2, transport, billingType, upstreamModelMismatch)
 	if err != nil {
 		response.Error(c, 500, "Failed to get group statistics")
 		return
@@ -728,6 +743,12 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		}
 		dim.NativeCompactionV2 = &value
 	}
+	transport, transportErr := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if transportErr != nil {
+		response.BadRequest(c, transportErr.Error())
+		return
+	}
+	dim.UpstreamTransport = transport
 	if v := c.Query("billing_type"); v != "" {
 		if bt, err := strconv.ParseInt(v, 10, 8); err == nil {
 			btVal := int8(bt)

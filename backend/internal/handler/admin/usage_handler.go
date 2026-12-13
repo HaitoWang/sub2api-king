@@ -132,6 +132,11 @@ func (h *UsageHandler) List(c *gin.Context) {
 		stream = &val
 	}
 
+	transport, err := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
 		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
@@ -199,6 +204,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		RequestType:           requestType,
 		Stream:                stream,
 		NativeCompactionV2:    nativeCompactionV2,
+		UpstreamTransport:     transport,
 		BillingType:           billingType,
 		BillingMode:           billingMode,
 		UpstreamModelMismatch: upstreamModelMismatch,
@@ -279,6 +285,11 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		stream = &val
 	}
 
+	transport, err := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
 		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
@@ -354,6 +365,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		RequestType:           requestType,
 		Stream:                stream,
 		NativeCompactionV2:    nativeCompactionV2,
+		UpstreamTransport:     transport,
 		BillingType:           billingType,
 		BillingMode:           billingMode,
 		UpstreamModelMismatch: upstreamModelMismatch,

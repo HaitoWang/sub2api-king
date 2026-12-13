@@ -146,3 +146,17 @@ func (r *settingRepository) Delete(ctx context.Context, key string) error {
 	_, err := r.client.Setting.Delete().Where(setting.KeyEQ(key)).Exec(ctx)
 	return err
 }
+
+// CompareAndSwapSmartWSCapacity commits both process-wide limits as one revision.
+func (r *settingRepository) CompareAndSwapSmartWSCapacity(ctx context.Context, previous *string, next string) (bool, error) {
+	const key = service.SettingKeySmartWSCapacity
+	if previous == nil {
+		_, err := r.client.Setting.Create().SetKey(key).SetValue(next).SetUpdatedAt(time.Now()).Save(ctx)
+		if ent.IsConstraintError(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	n, err := r.client.Setting.Update().Where(setting.KeyEQ(key), setting.ValueEQ(*previous)).SetValue(next).SetUpdatedAt(time.Now()).Save(ctx)
+	return n == 1, err
+}

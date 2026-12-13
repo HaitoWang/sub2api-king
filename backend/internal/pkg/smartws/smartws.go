@@ -41,8 +41,15 @@ func (e *SentError) RequestSent() bool { return true }
 // 16 MiB + 1 byte. Full 14.6 MiB multimodal input and same-socket reuse
 // passed integrity checks. Check both original body and encoded wire message.
 const maxRequestBytes = 16 << 20
-const maxFrameBytes = 8 << 20
+const maxFrameBytes = MaxResponseMessageBytes
 const maxNegativeEntries = 256
+
+const (
+	DefaultMaxConnsPerAccount = 256
+	DefaultMaxConnsTotal      = 4096
+	// Both startup and saved values must round-trip through the admin UI.
+	MaxConfigurableConns int64 = 1<<53 - 1
+)
 
 type poolConfig struct {
 	capacity, perKey                            int
@@ -65,6 +72,7 @@ type Pool struct {
 	config                poolConfig
 	connections           map[*connection]struct{}
 	connectionsByKey      map[string]map[*connection]struct{}
+	independent           map[string]map[*connection]struct{}
 	accounts              map[string]*accountState
 	changed               chan struct{}
 	waiting, waitingBytes int
@@ -77,21 +85,40 @@ type Pool struct {
 	closed                bool
 	stop                  chan struct{}
 	closeOnce             sync.Once
+	warm                  map[string]*warmPlan
+	warmCtx               context.Context
+	stopWarm              context.CancelFunc
+	warmWG                sync.WaitGroup
+	warming               int
+	networkReady          int
 }
 type connection struct {
 	pool           *Pool
 	ws             *websocket.Conn
+	writeLimit     int64
 	key            string
+	idleKey        string
+	exactOnly      bool
 	capabilityKey  string
 	accountKey     string
 	reusable       bool
 	created, used  time.Time
 	active         *lease
 	lastResponseID string
+	reserve        *warmSlot
 	closeOnce      sync.Once
 }
 type lease struct {
 	requestBytes int
+	oversized    bool
+	warmHeaders  http.Header
+	reserveKey   string
+	idleKey      string
+	affinity     bool
+	pin          bool
+	profile      string
+	network      *readyTLS
+	route        string
 	events       chan frame
 	done         chan struct{}
 	once         sync.Once
@@ -106,7 +133,8 @@ func NewPool() *Pool {
 	return newPool(defaultPoolConfig())
 }
 func defaultPoolConfig() poolConfig {
-	return poolConfig{capacity: 128, perKey: 64, adaptive: true, perAccount: 256, hardCapacity: 4096, preferImmediate: true,
+	return poolConfig{capacity: 128, perKey: 64, adaptive: true, preferImmediate: true,
+		perAccount: DefaultMaxConnsPerAccount, hardCapacity: DefaultMaxConnsTotal,
 		wait: 2500 * time.Millisecond, maxWaiters: 256, accountWaiters: 32, maxWaitingBytes: 64 << 20, idle: 300 * time.Second,
 		lifetime: 20 * time.Minute, handshake: 5 * time.Second, allowed: productionTarget,
 		dialer: &websocket.Dialer{HandshakeTimeout: 5 * time.Second, EnableCompression: false,
@@ -117,8 +145,11 @@ func newPool(c poolConfig) *Pool {
 	configureDialAdmission(&c)
 	p := &Pool{config: c, connections: make(map[*connection]struct{}), openingKeys: make(map[string]int),
 		connectionsByKey: make(map[string]map[*connection]struct{}),
+		independent:      make(map[string]map[*connection]struct{}),
 		accounts:         make(map[string]*accountState), changed: make(chan struct{}),
 		negative: make(map[string]time.Time), dials: make(map[string]*dialState), counters: make(map[string]uint64), stop: make(chan struct{})}
+	p.warmCtx, p.stopWarm = context.WithCancel(context.Background())
+	p.warm = make(map[string]*warmPlan)
 	go p.sweep()
 	return p
 }
@@ -152,6 +183,12 @@ func (p *Pool) Stats() map[string]any {
 	result["dial_burst"] = p.config.dialBurst
 	result["prefer_immediate"] = p.config.preferImmediate
 	result["dial_capabilities"] = len(p.dials)
+	p.warmStatsLocked(result)
+	available := 0
+	for _, entries := range p.independent {
+		available += len(entries)
+	}
+	result["idle_reuse_available"] = available
 	result["handshake_diagnostics"] = append([]handshakeDiagnostic(nil), p.handshakes...)
 	for k, v := range p.counters {
 		result[k] = v
@@ -162,6 +199,11 @@ func (p *Pool) Close() {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		p.closed = true
+		p.stopWarm()
+		for _, plan := range p.warm {
+			p.dropNetworkLocked(plan)
+		}
+		p.warm = nil
 		close(p.stop)
 		all := make([]*connection, 0, len(p.connections))
 		for c := range p.connections {
@@ -171,17 +213,22 @@ func (p *Pool) Close() {
 		for _, c := range all {
 			c.discard()
 		}
+		p.warmWG.Wait()
 	})
 }
 func (p *Pool) sweep() {
 	timer := time.NewTicker(5 * time.Second)
 	defer timer.Stop()
+	warm := time.NewTicker(time.Second)
+	defer warm.Stop()
 	for {
 		select {
 		case <-p.stop:
 			return
 		case now := <-timer.C:
 			p.expireIdle(now)
+		case now := <-warm.C:
+			p.refill(now)
 		}
 	}
 }
@@ -204,6 +251,9 @@ func (p *Pool) expireIdle(now time.Time) {
 }
 
 func (p *Pool) expired(c *connection, now time.Time) bool {
+	if c.reserve != nil && (!now.Before(c.reserve.until) || p.warm[c.accountKey] == nil || p.warm[c.accountKey].key != c.reserve.profile) {
+		return true
+	}
 	return now.Sub(c.used) >= p.config.idle || now.Sub(c.created) >= p.config.lifetime
 }
 func (c *connection) discard() {
@@ -226,14 +276,19 @@ func (c *connection) readLoop() {
 		if err == nil && kind != websocket.TextMessage {
 			err = errors.New("non_text_frame")
 		}
-		if err != nil {
-			var closeErr *websocket.CloseError
-			if errors.As(err, &closeErr) && (closeErr.Code == 1008 || closeErr.Code == 1009) {
-				c.pool.negativeCache(c.capabilityKey)
-			}
-		}
 		c.pool.mu.Lock()
 		current := c.active
+		reserved := c.reserve != nil
+		if reserved {
+			// An unsolicited message or an early close on an unused socket
+			// should pause refills, not poison normal WS routing.
+			if _, live := c.pool.connections[c]; live && !c.pool.closed {
+				if plan := c.pool.warm[c.accountKey]; plan != nil && plan.key == c.reserve.profile {
+					plan.retryAfter = time.Now().Add(time.Minute)
+				}
+				c.pool.counters["prewarm_idle_closed"]++
+			}
+		}
 		// Once an error or unsolicited idle frame is known, make the socket
 		// unavailable under the same lock used by acquisition. Closing later
 		// must never race a fresh lease onto a known-dead connection.
@@ -242,6 +297,10 @@ func (c *connection) readLoop() {
 			c.pool.signalLocked()
 		}
 		c.pool.mu.Unlock()
+		var closeErr *websocket.CloseError
+		if !reserved && errors.As(err, &closeErr) && (closeErr.Code == 1008 || closeErr.Code == 1009) {
+			c.pool.negativeCache(c.capabilityKey)
+		}
 		if current == nil {
 			c.discard()
 			return
@@ -275,10 +334,16 @@ func (p *Pool) release(c *connection, l *lease, reuse bool, responseID string) {
 		c.lastResponseID = responseID
 	}
 	c.used = time.Now()
+	if l.pin {
+		c.exactOnly = true
+		c.reusable = l.affinity
+	}
 	_, present := p.connections[c]
-	keep := reuse && c.reusable && present && !p.closed && !p.expired(c, c.used)
+	keep := reuse && c.reusable && present && !p.closed && !p.overLimitLocked(c.accountKey) && !p.expired(c, c.used)
 	if !keep {
 		p.detachLocked(c)
+	} else {
+		p.addIdleLocked(c)
 	}
 	p.signalLocked()
 	p.mu.Unlock()
@@ -380,6 +445,11 @@ func reliableSession(h http.Header) bool {
 // Try leaves req.Body untouched. handled=false guarantees no generation was sent,
 // so the caller can invoke its original HTTP/plugin implementation unchanged.
 func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, bool, error) {
+	return p.TryWithOptions(req, proxyURL, scope, Options{})
+}
+
+func (p *Pool) TryWithOptions(req *http.Request, proxyURL, scope string, opts Options) (*http.Response, bool, error) {
+	opts.report("http", "ineligible")
 	if p == nil || req == nil || req.Method != http.MethodPost || req.URL == nil ||
 		!p.config.allowed(req.URL) || req.GetBody == nil {
 		return nil, false, nil
@@ -392,6 +462,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 	}
 	if req.ContentLength > maxRequestBytes {
 		p.count("request_too_large")
+		opts.report("http", "request_too_large")
 		return nil, false, nil
 	}
 	copyBody, err := req.GetBody()
@@ -402,6 +473,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 	_ = copyBody.Close()
 	if len(data) > maxRequestBytes {
 		p.count("request_too_large")
+		opts.report("http", "request_too_large")
 		return nil, false, nil
 	}
 	if readErr != nil {
@@ -415,6 +487,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 	}
 	if len(message) > maxRequestBytes {
 		p.count("request_too_large")
+		opts.report("http", "request_too_large")
 		return nil, false, nil
 	}
 	dialer := *p.config.dialer
@@ -424,6 +497,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 		if parseErr != nil || proxy.Hostname() == "" || (proxy.Scheme != "http" && proxy.Scheme != "socks5" && proxy.Scheme != "socks5h") ||
 			proxy.Fragment != "" || proxy.RawQuery != "" || (proxy.Path != "" && proxy.Path != "/") {
 			p.count("unsupported_proxy")
+			opts.report("http", "unsupported_proxy")
 			return nil, false, nil
 		}
 		if proxy.Scheme == "socks5h" {
@@ -441,6 +515,9 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 		u.Scheme = "ws"
 	}
 	key := digest(u.String(), proxyURL, scope, headersKey(headers, false))
+	if opts.AccountID > 0 {
+		key = digest(key, fmt.Sprint(opts.AccountID), fmt.Sprint(opts.GroupID))
+	}
 	capabilityKey := digest(u.String(), proxyURL, headersKey(headers, true))
 	accountKey := accountAdmissionKey(&u, headers)
 	reusable := strings.TrimSpace(scope) != "" && reliableSession(headers)
@@ -449,18 +526,41 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 	responseHeaders := make(http.Header)
 	l := newLease()
 	l.requestBytes = len(message)
+	l.affinity = reusable
+	plan := newWarmPlan(opts, &dialer, &u, headers, proxyURL, scope, accountKey, capabilityKey, data)
+	if plan != nil {
+		if plan.idle > 0 {
+			l.reserveKey = plan.claimKey
+		}
+		l.profile = plan.key
+		p.prepareIdleLease(l, plan, opts, scope, headers, data)
+	}
 	c, permit, err = p.acquire(req.Context(), key, capabilityKey, accountKey, reusable, l)
 	if err != nil {
 		return nil, true, err
 	}
 	if c == nil && permit == nil {
+		opts.report("http", l.route)
 		return nil, false, nil
 	}
 	if c == nil {
+		opts.report("ws", "new")
 		dialCtx, cancel := context.WithTimeout(req.Context(), p.config.handshake)
-		ws, resp, dialErr := dialer.DialContext(dialCtx, u.String(), headers)
+		warmTLS := l.network
+		if warmTLS != nil {
+			warmTLS.bind(&dialer)
+			opts.report("ws", "tls_prewarmed")
+		}
+		dialHeaders := headers
+		if l.idleKey != "" {
+			dialHeaders = plan.headers
+		}
+		ws, resp, dialErr := dialer.DialContext(dialCtx, u.String(), dialHeaders)
 		cancel()
 		if dialErr != nil {
+			if warmTLS != nil {
+				warmTLS.close()
+			}
 			sample, complete := sampleHandshakeBody(resp)
 			outcome := "connect_error"
 			if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
@@ -478,7 +578,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 					outcome = "blank_403"
 				}
 			}
-			p.recordHandshake(key, capabilityKey, headers, resp, sample, complete, outcome)
+			p.recordHandshake(key, capabilityKey, dialHeaders, resp, sample, complete, outcome)
 			p.mu.Lock()
 			p.finishDialLocked(permit, outcome, time.Now())
 			p.finishOpeningLocked(key, accountKey)
@@ -497,6 +597,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 					_ = resp.Body.Close()
 				}
 				p.count("blank_403_fallback")
+				opts.report("http", "blank_403_fallback")
 				return nil, false, nil
 			}
 			if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
@@ -507,9 +608,11 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 					}
 					p.negativeCache(capabilityKey)
 					p.count("unsupported_handshake")
+					opts.report("http", "unsupported_handshake")
 					return nil, false, nil
 				default:
 					p.count("handshake_http_error")
+					opts.report("ws", "handshake_http_error")
 					resp.Request = req
 					if resp.Body == nil {
 						resp.Body = http.NoBody
@@ -521,17 +624,28 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 				_ = resp.Body.Close()
 			}
 			p.count("connect_fallback")
+			opts.report("http", "connect_fallback")
 			return nil, false, nil
 		}
 		responseHeaders = handshakeResponseHeaders(resp)
 		ws.SetReadLimit(maxFrameBytes)
-		c = &connection{pool: p, ws: ws, key: key, capabilityKey: capabilityKey, accountKey: accountKey, reusable: reusable, created: time.Now(), used: time.Now(), active: l}
+		c = &connection{pool: p, ws: ws, writeLimit: connectionWriteLimit(resp), key: key, capabilityKey: capabilityKey, accountKey: accountKey, reusable: reusable, created: time.Now(), used: time.Now(), active: l}
 		p.mu.Lock()
+		c.allowIndependentReuse(l, responseHeaders)
 		p.finishDialLocked(permit, "success", time.Now())
 		p.finishOpeningLocked(key, accountKey)
 		if p.closed {
 			p.mu.Unlock()
 			_ = ws.Close()
+			opts.report("http", "pool_closed")
+			return nil, false, nil
+		}
+		if !l.fits(c) {
+			p.counters["request_too_large"]++
+			p.signalLocked()
+			p.mu.Unlock()
+			_ = ws.Close()
+			opts.report("http", "request_too_large")
 			return nil, false, nil
 		}
 		p.attachLocked(c)
@@ -540,6 +654,11 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 		p.counters["opened"]++
 		p.mu.Unlock()
 		go c.readLoop()
+	} else {
+		if l.warmHeaders != nil {
+			responseHeaders = l.warmHeaders
+		}
+		opts.report("ws", l.route)
 	}
 	if err := req.Context().Err(); err != nil {
 		p.release(c, l, false, "")
@@ -559,6 +678,7 @@ func (p *Pool) Try(req *http.Request, proxyURL, scope string) (*http.Response, b
 		return nil, true, sentTransportError("upstream write interrupted", err, true)
 	}
 	p.count("dispatched")
+	p.observeDemand(plan, key, headers, reusable, l.route)
 	body := newEventBody(req.Context(), p, c, l)
 	responseHeaders.Set("Content-Type", "text/event-stream")
 	responseHeaders.Set("X-Sub2-Upstream-Transport", "websocket")

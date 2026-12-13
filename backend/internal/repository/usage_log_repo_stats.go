@@ -753,6 +753,9 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
 	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
 	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
+	if cond := usageTransportCondition(filters.UpstreamTransport, ""); cond != "" {
+		conditions = append(conditions, cond)
+	}
 	if filters.BillingType != nil {
 		conditions = append(conditions, fmt.Sprintf("billing_type = $%d", len(args)+1))
 		args = append(args, int16(*filters.BillingType))
@@ -775,6 +778,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			SELECT
 				COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown') AS inbound_endpoint,
 				COALESCE(NULLIF(TRIM(upstream_endpoint), ''), 'unknown') AS upstream_endpoint,
+				upstream_transport, upstream_transport_detail,
 				input_tokens,
 				output_tokens,
 				cache_creation_tokens,
@@ -799,7 +803,10 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			COALESCE(SUM(total_cost), 0) AS cost,
 			COALESCE(SUM(actual_cost), 0) AS actual_cost,
 			COALESCE(SUM(account_cost), 0) AS account_cost,
-			COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+			COALESCE(AVG(duration_ms), 0) AS avg_duration_ms,
+			COUNT(*) FILTER (WHERE upstream_transport = 'ws'),
+			COUNT(*) FILTER (WHERE upstream_transport = 'http'),
+			COUNT(*) FILTER (WHERE upstream_transport = 'ws' AND upstream_transport_detail = 'prewarmed')
 		FROM scoped
 		GROUP BY GROUPING SETS (
 			(),
@@ -820,6 +827,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 	for rows.Next() {
 		var (
 			inboundGrouped, upstreamGrouped                                      int
+			wsRequests, httpRequests, prewarmedRequests                          int64
 			inboundEndpoint, upstreamEndpoint                                    sql.NullString
 			requests, inputTokens, outputTokens, cacheCreationTokens, cacheReads int64
 			cost, actualCost, accountCost, averageDurationMs                     float64
@@ -838,6 +846,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			&actualCost,
 			&accountCost,
 			&averageDurationMs,
+			&wsRequests, &httpRequests, &prewarmedRequests,
 		); err != nil {
 			return nil, err
 		}
@@ -847,6 +856,10 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 		switch {
 		case inboundGrouped == 1 && upstreamGrouped == 1:
 			stats.TotalRequests = requests
+			stats.WSRequests = wsRequests
+			stats.HTTPRequests = httpRequests
+			stats.PrewarmedRequests = prewarmedRequests
+			stats.UnknownTransportRequests = requests - wsRequests - httpRequests
 			stats.TotalInputTokens = inputTokens
 			stats.TotalOutputTokens = outputTokens
 			stats.TotalCacheCreationTokens = cacheCreationTokens

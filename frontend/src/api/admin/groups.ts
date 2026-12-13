@@ -114,6 +114,21 @@ export async function runGroupDegradeCheck(
 }
 
 export interface SmartWSPolicy {
+  runtime?: {
+    prewarm_ready?: number
+    prewarm_claimed?: number
+    prewarm_failed?: number
+    prewarm_connecting?: number
+    prewarm_target?: number
+    prewarm_tls_ready?: number
+    prewarm_tls_claimed?: number
+    prewarm_opened?: number
+    prewarm_refused?: number
+    idle_reuse_available?: number
+    idle_reuse_eligible?: number
+    idle_reuse_hits?: number
+    exact_reuse_hits?: number
+  }
   enabled: boolean
   revision: number
 }

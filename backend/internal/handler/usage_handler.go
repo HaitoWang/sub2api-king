@@ -163,6 +163,11 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 		stream = &val
 	}
 
+	transport, transportErr := service.ParseUsageTransportFilter(c.Query("upstream_transport"))
+	if transportErr != nil {
+		response.BadRequest(c, transportErr.Error())
+		return nil, false
+	}
 	var nativeCompactionV2 *bool
 	if raw := strings.TrimSpace(c.Query("native_compaction_v2")); raw != "" {
 		value, err := strconv.ParseBool(raw)
@@ -250,6 +255,7 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			RequestType:        requestType,
 			Stream:             stream,
 			NativeCompactionV2: nativeCompactionV2,
+			UpstreamTransport:  transport,
 			BillingType:        billingType,
 			BillingMode:        billingMode,
 			StartTime:          startPtr,

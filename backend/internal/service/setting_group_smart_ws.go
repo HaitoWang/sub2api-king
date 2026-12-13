@@ -172,3 +172,11 @@ func (s *SettingService) GroupSmartWSEnabled(ctx context.Context, groupID int64)
 	s.groupSmartWSCache[groupID] = groupSmartWSCacheEntry{enabled: enabled, expires: now.Add(groupSmartWSCacheTTL)}
 	return enabled
 }
+
+// SmartWSPrewarmTarget is the per-account limit of the current process.
+func (s *SettingService) SmartWSPrewarmTarget() int {
+	if s == nil || s.cfg == nil {
+		return 0
+	}
+	return s.cfg.Gateway.OpenAIWS.SmartWSPrewarmIdle
+}

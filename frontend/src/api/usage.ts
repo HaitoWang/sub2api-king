@@ -12,6 +12,7 @@ import type {
   TrendDataPoint,
   ModelStat,
   GroupStat,
+  UsageTransportFilter,
   UsageRequestType,
   UserErrorRequest,
   UserErrorRequestDetail,
@@ -64,6 +65,7 @@ export interface TrendParams {
   group_id?: number
   request_type?: UsageRequestType
   stream?: boolean
+  upstream_transport?: UsageTransportFilter
   native_compaction_v2?: boolean | null
   billing_type?: number | null
   billing_mode?: string | null
@@ -286,6 +288,7 @@ export async function getDashboardModels(params?: {
   group_id?: number
   request_type?: UsageRequestType
   stream?: boolean
+  upstream_transport?: UsageTransportFilter
   native_compaction_v2?: boolean | null
   billing_type?: number | null
   billing_mode?: string | null
